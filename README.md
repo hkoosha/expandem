@@ -25,11 +25,11 @@ expandem path/to/source.rs --fix
 `--fix` simplifies the expanded output without adding imports:
 
 - Removes literal `if true` conditions and their unreachable `else` branches,
-  including in `return` expressions and generated implementations. Required block
-  scope and attributes are preserved; other conditions are unchanged.
+  including in `return` expressions and generated implementations. Required
+  block scope and attributes are preserved; other conditions are unchanged.
 - Removes redundant braces around single-expression `return` operands, including
-  blocks exposed by branch simplification. Blocks with statements, attributes, or
-  modifiers such as `unsafe`, `const`, and `async` are preserved.
+  blocks exposed by branch simplification. Blocks with statements, attributes,
+  or modifiers such as `unsafe`, `const`, and `async` are preserved.
 - Removes redundant expression and type parentheses while preserving precedence,
   required grouping, attributes, comments, and token boundaries.
 - Shortens path prefixes only when the shorter path resolves to the same item in

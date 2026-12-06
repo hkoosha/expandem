@@ -14,7 +14,7 @@ fmt:
   cargo fmt
 
 test:
-  cargo test
+  cargo test --offline --frozen
 
 clippy: fmt
   cargo clippy --offline --frozen
@@ -31,3 +31,9 @@ run *args:
   cargo run -- {{ args }}
 alias r := run
 
+install: build-release
+  cargo install --path .
+
+quick-install:
+  cargo build --release
+  cargo install --path .

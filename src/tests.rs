@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::internal::{
+        expand_file,
         macro_path_matches,
         remove_redundant_delimiters,
         simplify_path_prefixes,
@@ -22,6 +23,35 @@ mod tests {
         },
     };
     use ra_ap_test_fixture::WithFixture;
+    use std::path::PathBuf;
+
+    fn parse(args: &[&str]) -> Result<crate::Options, (String, i32)> {
+        return crate::parse_options(
+            None,
+            args.iter().map(|it| (*it).to_owned()),
+        );
+    }
+
+    #[test]
+    fn file_flags_make_every_positional_a_macro() {
+        let options =
+            parse(&["-f", "a.rs", "--file", "b.rs", "-o", "out", "x::m"])
+                .unwrap();
+        assert_eq!(options.sources, ["a.rs", "b.rs"].map(PathBuf::from));
+        assert_eq!(options.macros, ["x::m".to_owned()].into());
+
+        let options = parse(&["a.rs", "x::m"]).unwrap();
+        assert_eq!(options.sources, ["a.rs"].map(PathBuf::from));
+        assert_eq!(options.macros, ["x::m".to_owned()].into());
+    }
+
+    #[test]
+    fn several_sources_require_a_destination() {
+        assert_eq!(parse(&["-f", "a.rs", "-f", "b.rs"]).unwrap_err().1, 2);
+        assert!(parse(&["-f", "a.rs", "-f", "b.rs", "-i"]).is_ok());
+        assert!(parse(&["-f", "a.rs", "-f", "b.rs", "-o", "out"]).is_ok());
+        assert!(parse(&["-f", "a.rs"]).is_ok());
+    }
 
     fn unwrap_true_branches(source: &str) -> String {
         return unwrap_literal_true_branches(source.to_owned());
@@ -570,5 +600,29 @@ impl<T> Container<T> { pub const ID: u8 = 1; }
         let path = return_path(&file, "item");
         assert!(path.first_segment().unwrap().coloncolon_token().is_some());
         assert_eq!(path.segments().count(), 2);
+    }
+
+    #[test]
+    fn expands_selected_entries_of_a_derive_list() {
+        let (db, files) = RootDatabase::with_many_files(
+            r#"
+//- proc_macros: derive_identity
+//- minicore: derive, clone, copy
+//- /main.rs crate:main
+#[derive(Clone, proc_macros::DeriveIdentity, Copy)]
+struct Unit;
+"#,
+        );
+        let options =
+            crate::parse_options(None, ["main.rs".to_owned()].into_iter())
+                .unwrap();
+        let output = expand_file(&db, files[0].file_id(&db), &options).unwrap();
+
+        assert!(
+            output.starts_with("#[derive(Clone, Copy)]\nstruct Unit;\n"),
+            "{output}"
+        );
+        assert!(!output.contains("DeriveIdentity"), "{output}");
+        assert_eq!(output.matches("struct Unit").count(), 2, "{output}");
     }
 }

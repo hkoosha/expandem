@@ -9,8 +9,16 @@ const DEFAULT_MAX_EXPANSION_DEPTH: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Source file to transform.
-    pub source: std::path::PathBuf,
+    /// Source files to transform. Files sharing a Cargo workspace share one
+    /// analysis of it.
+    pub sources: Vec<std::path::PathBuf>,
+
+    /// Directory receiving each result, at the source's path relative to the
+    /// current directory. Ignored with [`Self::in_place`].
+    pub out_dir: Option<std::path::PathBuf>,
+
+    /// Overwrite each source file with its result.
+    pub in_place: bool,
 
     /// Path to rust-analyzer's proc-macro server
     pub proc_macro_srv: Option<std::path::PathBuf>,
@@ -44,8 +52,23 @@ pub struct Options {
     pub max_depth: usize,
 }
 
-pub fn expand(it: Options) -> Result<String, ExpandemError> {
-    return internal::expand(it);
+/// Expands every source of `options`, handing each result to `sink` as soon
+/// as it is ready.
+pub fn expand(
+    options: &Options,
+    sink: impl FnMut(&std::path::Path, Result<String, ExpandemError>),
+) {
+    internal::expand(options, sink);
+}
+
+/// Writes the `output` of `source` where `options` direct it: over the source
+/// with [`Options::in_place`], below [`Options::out_dir`], else to stdout.
+pub fn write_output(
+    options: &Options,
+    source: &std::path::Path,
+    output: &str,
+) -> Result<(), ExpandemError> {
+    return output::write(options, source, output);
 }
 
 pub fn parse_options(
@@ -81,7 +104,9 @@ mod internal {
         CrateOrigin,
         LangCrateOrigin,
         SourceDatabase,
+        relevant_crates,
     };
+    use ra_ap_ide_db::prime_caches::parallel_prime_caches;
     use ra_ap_ide_db::syntax_helpers::{
         LexedStr,
         prettify_macro_expansion,
@@ -113,8 +138,10 @@ mod internal {
         Vfs,
         VfsPath,
     };
+    use std::collections::VecDeque;
     use std::fs;
     use std::ops::Range;
+    use std::path::Path;
 
     fn substr(it: impl Display) -> String {
         let max = 30;
@@ -128,29 +155,56 @@ mod internal {
         };
     }
 
-    pub(crate) fn expand(options: Options) -> Result<String, ExpandemError> {
-        trace!("creating workspace");
-        let mut workspace = Workspace::load(options)?;
-
-        let (output, file_id) = {
-            trace!("creating editor");
-            let editor = workspace.editor();
-
-            trace!("opening context");
-            let ctx = Context::new(&workspace, editor)?;
-
-            trace!("ekran...");
-            (ctx.ekran()?, ctx.file_id)
-        };
-        if workspace.options.fix {
-            let output = simplify_syntax(output);
-            return Ok(simplify_path_prefixes(
-                output,
-                &mut workspace.db,
-                file_id,
-            ));
+    pub(crate) fn expand(
+        options: &Options,
+        mut sink: impl FnMut(&Path, Result<String, ExpandemError>),
+    ) {
+        let mut pending = VecDeque::with_capacity(options.sources.len());
+        for source in &options.sources {
+            match fs::canonicalize(source) {
+                Ok(path) => pending.push_back((
+                    source.as_path(),
+                    AbsPathBuf::assert_utf8(path),
+                )),
+                Err(err) => sink(source, Err(ExpandemError::wrap(err))),
+            }
         }
-        return Ok(output);
+
+        while let Some((source, path)) = pending.pop_front() {
+            trace!("creating workspace");
+            let mut workspace = match Workspace::load(&path, options) {
+                Ok(it) => it,
+                Err(err) => {
+                    sink(source, Err(err));
+                    continue;
+                }
+            };
+            let Some((file_id, _)) =
+                workspace.vfs.file_id(&VfsPath::from(path))
+            else {
+                sink(
+                    source,
+                    Err(ExpandemError::of_str(
+                        "not a source file owned by its discovered workspace",
+                    )),
+                );
+                continue;
+            };
+
+            // Every other pending file this workspace owns reuses its analysis.
+            let mut files = vec![(source, file_id)];
+            pending.retain(|(source, path)| {
+                match workspace.vfs.file_id(&VfsPath::from(path.clone())) {
+                    Some((file_id, _)) => {
+                        files.push((*source, file_id));
+                        false
+                    }
+                    None => true,
+                }
+            });
+
+            workspace.expand(&files, options, &mut sink);
+        }
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -160,11 +214,28 @@ mod internal {
         Other,
     }
 
+    /// Expands the selected macros of `file_id`, without `--fix` cleanup.
+    pub(super) fn expand_file(
+        db: &RootDatabase,
+        file_id: FileId,
+        options: &Options,
+    ) -> Result<String, ExpandemError> {
+        trace!("creating editor");
+        let editor = Editor {
+            sema: Semantics::new(db),
+            options,
+        };
+
+        trace!("opening context");
+        let ctx = Context::new(editor, file_id)?;
+
+        trace!("ekran...");
+        return ctx.ekran();
+    }
+
     struct Workspace {
         db: RootDatabase,
-        source: AbsPathBuf,
         vfs: Vfs,
-        options: Options,
     }
 
     struct Context<'db> {
@@ -175,13 +246,9 @@ mod internal {
 
     impl<'db> Context<'db> {
         fn new(
-            workspace: &Workspace,
             editor: Editor<'db>,
+            file_id: FileId,
         ) -> Result<Self, ExpandemError> {
-            let (file_id, _) = editor
-                .vfs
-                .file_id(&VfsPath::from(workspace.source.clone()))
-                .ok_or("not a source file owned by its discovered workspace")?;
             let krate = editor.sema.first_crate(file_id).ok_or_else(|| {
                 ExpandemError::of_str("the source file belongs to no crate")
             })?;
@@ -387,11 +454,13 @@ mod internal {
             .any(|index| lexed.text_start(index) == left.text().len());
     }
 
+    /// Leaves the text of `file_id` in `db` unchanged.
     pub(super) fn simplify_path_prefixes(
         mut output: String,
         db: &mut RootDatabase,
         file_id: FileId,
     ) -> String {
+        let original = db.file_text(file_id).text(db).clone();
         db.set_file_text(file_id, &output);
         let edits = ra_ap_hir::attach_db(&*db, || {
             let sema = Semantics::new(db);
@@ -496,6 +565,8 @@ mod internal {
 
             return edits.finish();
         });
+        // Later files of the batch are analysed against the original source.
+        db.set_file_text(file_id, &original);
         edits.apply(&mut output);
         return output;
     }
@@ -668,11 +739,10 @@ mod internal {
     }
 
     impl Workspace {
-        fn load(options: Options) -> Result<Self, ExpandemError> {
-            let source = AbsPathBuf::assert_utf8(
-                fs::canonicalize(&options.source)
-                    .map_err(ExpandemError::wrap)?,
-            );
+        fn load(
+            source: &AbsPathBuf,
+            options: &Options,
+        ) -> Result<Self, ExpandemError> {
             trace!("reading workspace: {source}");
 
             let cargo_config = CargoConfig {
@@ -709,29 +779,75 @@ mod internal {
                 &|_| {},
             )
             .map_err(|it| ExpandemError::Other(it.into_boxed_dyn_error()))?;
-
             trace!("workspace loaded");
-            return Ok(Workspace {
-                db,
-                source,
-                vfs,
-                options,
-            });
+
+            return Ok(Workspace { db, vfs });
         }
 
-        fn editor(&self) -> Editor<'_> {
-            return Editor {
-                sema: Semantics::new(&self.db),
-                options: &self.options,
-                vfs: &self.vfs,
-            };
+        fn expand(
+            &mut self,
+            files: &[(&Path, FileId)],
+            options: &Options,
+            sink: &mut impl FnMut(&Path, Result<String, ExpandemError>),
+        ) {
+            prime_dependencies(
+                &self.db,
+                files.iter().map(|&(_, file_id)| file_id),
+            );
+
+            if !options.fix {
+                for &(source, file_id) in files {
+                    sink(source, expand_file(&self.db, file_id, options));
+                }
+                return;
+            }
+
+            // `--fix` edits the database; expand every file before that so
+            // none of them invalidates the analysis the others need.
+            let outputs = files
+                .iter()
+                .map(|&(source, file_id)| {
+                    (source, file_id, expand_file(&self.db, file_id, options))
+                })
+                .collect::<Vec<_>>();
+            for (source, file_id, output) in outputs {
+                sink(
+                    source,
+                    output.map(|it| {
+                        simplify_path_prefixes(
+                            simplify_syntax(it),
+                            &mut self.db,
+                            file_id,
+                        )
+                    }),
+                );
+            }
         }
+    }
+
+    /// rust-analyzer computes def maps lazily and, from a single thread,
+    /// one crate at a time; computing those of every crate the source files
+    /// depend on dominates the runtime. Compute them up front, in parallel.
+    fn prime_dependencies(
+        db: &RootDatabase,
+        files: impl Iterator<Item = FileId>,
+    ) {
+        let mut scope = files
+            .flat_map(|file_id| relevant_crates(db, file_id))
+            .flat_map(|krate| krate.transitive_deps(db))
+            .collect::<Vec<_>>();
+        scope.sort_unstable();
+        scope.dedup();
+
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get);
+        trace!("priming {} crates on {threads} threads", scope.len());
+        parallel_prime_caches(db, &scope, threads, &|_| {});
     }
 
     struct Editor<'a> {
         sema: Semantics<'a, RootDatabase>,
         options: &'a Options,
-        vfs: &'a Vfs,
     }
 
     //noinspection DuplicatedCode
@@ -829,110 +945,88 @@ mod internal {
 
                 let mut generated = Vec::new();
 
-                item
-                    .attrs()
-                    .filter_map(|it| {
-                        it.meta().map(|meta| (meta, it.syntax().text_range()))
-                    })
-                    .filter(|(meta, _range)| {
-                        meta.path().is_some_and(|p| p.to_string() == "derive")
-                    })
-                    .map(|(meta, range)| (derive_entries(&meta), meta, range))
-                    .map(|(entries, meta, range)| {
-                        (
-                            self.sema
-                                .resolve_derive_macro(&meta)
-                                .unwrap_or_default()
-                                .into_iter()
+                for attr in item.attrs() {
+                    let Some(meta) = attr.meta()
+                    else {
+                        continue;
+                    };
+                    if !meta
+                        .path()
+                        .is_some_and(|path| path.to_string() == "derive")
+                    {
+                        continue;
+                    }
+
+                    // One entry per derive, in the order rust-analyzer
+                    // resolves and expands them.
+                    let entries = derive_entries(&meta);
+                    let resolved = self
+                        .sema
+                        .resolve_derive_macro(&meta)
+                        .unwrap_or_default();
+                    let selected = entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, entry)| {
+                            let origin = resolved
+                                .get(*index)
+                                .copied()
                                 .flatten()
-                                .collect::<Vec<_>>(),
-                            entries,
-                            meta,
-                            range,
-                        )
-                    })
-                    .map(|(resolved, entries, meta, range)| {
-                        (
-                            entries
-                                .iter()
-                                .enumerate()
-                                .filter(|(index, entry)| {
-                                    let origin = resolved
-                                        .get(*index)
-                                        .map(|it| self.origin(*it))
-                                        .unwrap_or(MacroOrigin::Other);
-                                    self.selects(entry, origin)
-                                })
-                                .map(|(index, _)| index)
-                                .collect::<Vec<_>>(),
-                            resolved,
-                            entries,
-                            meta,
-                            range,
-                        )
-                    })
-                    .filter(|(it, ..)| !it.is_empty())
-                    .map(|(selected, resolved, entries, meta, range)| {
-                        (
-                            entries
-                                .iter()
-                                .enumerate()
-                                .filter(|(index, _)| !selected.contains(index))
-                                .map(|(_, entry)| entry.clone())
-                                .collect::<Vec<_>>(),
-                            selected,
-                            resolved,
-                            entries,
-                            meta,
-                            range,
-                        )
-                    })
-                    .try_for_each(
-                        |(
-                             remaining,
-                             selected,
-                             _resolved,
-                             _entries,
-                             meta,
-                             range,
-                         )| {
-                            let expansions = self
-                                .sema
-                                .expand_derive_macro(&meta)
-                                .ok_or_else(|| ExpandemError::of_str("could not expand macro"))?;
-                            if expansions.len() != 1 {
-                                return ExpandemError::fail(
-                                    "could not match derive macros to their expansions",
-                                );
-                            }
+                                .map_or(MacroOrigin::Other, |it| {
+                                    self.origin(it)
+                                });
+                            self.selects(entry, origin)
+                        })
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>();
+                    if selected.is_empty() {
+                        continue;
+                    }
 
-                            for index in &selected {
-                                let Some(Some(expansion)) = expansions.get(*index)
-                                else {
-                                    return ExpandemError::fail("derive macro has no expansion");
-                                };
+                    let expansions =
+                        self.sema.expand_derive_macro(&meta).ok_or_else(
+                            || ExpandemError::of_str("could not expand macro"),
+                        )?;
+                    if expansions.len() != entries.len() {
+                        return ExpandemError::fail(
+                            "could not match derive macros to their expansions",
+                        );
+                    }
 
-                                generated.push(self.expand_selected_node(
-                                    krate,
-                                    &expansion.value,
-                                    self.next_level(depth)?,
-                                )?);
-                            }
+                    for &index in &selected {
+                        let Some(Some(expansion)) = expansions.get(index)
+                        else {
+                            return ExpandemError::fail(format!(
+                                "derive macro has no expansion: {}",
+                                entries[index],
+                            ));
+                        };
 
-                            let replacement = if remaining.is_empty() {
-                                String::new()
-                            } else {
-                                format!("#[derive({})]", remaining.join(", "))
-                            };
+                        generated.push(self.expand_selected_node(
+                            krate,
+                            &expansion.value,
+                            self.next_level(depth)?,
+                        )?);
+                    }
 
-                            edits.push(Edit {
-                                range,
-                                replacement,
-                            });
+                    let remaining = entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| !selected.contains(index))
+                        .map(|(_, entry)| entry.as_str())
+                        .collect::<Vec<_>>();
+                    let replacement = if remaining.is_empty() {
+                        String::new()
+                    }
+                    else {
+                        format!("#[derive({})]", remaining.join(", "))
+                    };
 
-                            Ok(())
-                        },
-                    )?;
+                    edits.push(Edit {
+                        range: attr.syntax().text_range(),
+                        replacement,
+                    });
+                }
 
                 if !generated.is_empty() {
                     edits.push(Edit {
@@ -1157,30 +1251,35 @@ mod internal {
             .collect()
     }
 
-    fn derive_entries(meta: &ast::Meta) -> Option<String> {
-        if let ast::Meta::TokenTreeMeta(meta) = meta
-            && let Some(token_tree) = meta.token_tree()
-        {
-            let name = token_tree
-                .token_trees_and_tokens()
-                .flat_map(|it| match it {
-                    NodeOrToken::Token(token) => Some(token),
-                    _ => None,
-                })
-                .flat_map(|it| match it.text() {
-                    "," => Some(",".to_string()),
-                    "(" | ")" => None,
-                    txt if txt.trim().is_empty() => None,
-                    txt => Some(txt.to_string()),
-                })
-                .collect::<String>();
+    /// Paths listed by a `derive` attribute, e.g. `["Debug", "serde::Serialize"]`.
+    fn derive_entries(meta: &ast::Meta) -> Vec<String> {
+        let ast::Meta::TokenTreeMeta(meta) = meta
+        else {
+            return Vec::new();
+        };
+        let Some(token_tree) = meta.token_tree()
+        else {
+            return Vec::new();
+        };
 
-            if !name.is_empty() {
-                return Some(name);
+        let mut entries = Vec::new();
+        let mut entry = String::new();
+        for token in token_tree
+            .token_trees_and_tokens()
+            .filter_map(NodeOrToken::into_token)
+        {
+            if token.kind().is_trivia() {
+                continue;
+            }
+            match token.text() {
+                "(" | ")" => {}
+                "," => entries.push(std::mem::take(&mut entry)),
+                text => entry.push_str(text),
             }
         }
-
-        return None;
+        entries.push(entry);
+        entries.retain(|entry| !entry.is_empty());
+        return entries;
     }
 
     fn covers(
@@ -1216,14 +1315,16 @@ usage:
 ";
 
     const HELP_SUFFIX: &str = concat!("\
-[OPTIONS] <SOURCE> [MACROS]...
-
 arguments:
-  <SOURCE>     source file to transform.
+  <SOURCE>     source file to transform. omit when passing --file; every positional is then a macro.
   [MACROS]...  macro paths to expand; trailing `*` matches that path and trailing `**` also matches nested paths.
                do not include `!`. omit to expand all macros.
 
 options:
+  -f, --file <PATH>              source file to transform; repeatable. sources sharing a workspace load it once.
+  -o, --out-dir <DIR>            write each result to DIR/<source path relative to the current directory>.
+  -i, --in-place                 overwrite each source with its result; takes precedence over --out-dir.
+                                 several sources require --out-dir or --in-place.
       --include-std              expand macros defined by the `std` crate.
       --include-core             expand macros defined by the `core` crate.
   -n, --negate                   treat MACROS as exclusions rather than inclusions.
@@ -1237,11 +1338,11 @@ options:
   Version: ", env!("CARGO_PKG_VERSION"));
 
     fn help_text(bin_name: Option<&str>) -> String {
+        let bin_name = bin_name.unwrap_or("expandem");
         format!(
-            "{} {} {}",
-            HELP_PREFIX,
-            bin_name.unwrap_or("expandem"),
-            HELP_SUFFIX
+            "{HELP_PREFIX} {bin_name} [OPTIONS] <SOURCE> [MACROS]...\n \
+             {bin_name} [OPTIONS] (--file <SOURCE>)... [MACROS]...\n\n\
+             {HELP_SUFFIX}"
         )
     }
 
@@ -1249,9 +1350,11 @@ options:
         bin_name: Option<&str>,
         args: impl Iterator<Item = String>,
     ) -> Result<Options, (String, i32)> {
-        let mut source = None;
+        let mut positionals = Vec::new();
         let mut this = Options {
-            source: "/".into(),
+            sources: Vec::new(),
+            out_dir: None,
+            in_place: false,
             macros: BTreeSet::new(),
             include_std: false,
             include_core: false,
@@ -1268,18 +1371,26 @@ options:
 
         while let Some(arg) = args.next() {
             if positional_only || !arg.starts_with('-') || arg == "-" {
-                if source.is_none() {
-                    source = Some(PathBuf::from(arg));
-                }
-                else {
-                    this.macros.insert(arg);
-                }
+                positionals.push(arg);
                 continue;
             }
 
             match arg.as_str() {
                 "-h" | "--help" => return Err((help_text(bin_name), 0)),
                 "--" => positional_only = true,
+                "-i" | "--in-place" => this.in_place = true,
+                "-f" | "--file" => {
+                    let val = args.next().ok_or_else(|| {
+                        (format!("{arg} requires a value"), 2)
+                    })?;
+                    this.sources.push(PathBuf::from(val));
+                }
+                "-o" | "--out-dir" => {
+                    let val = args.next().ok_or_else(|| {
+                        (format!("{arg} requires a value"), 2)
+                    })?;
+                    this.out_dir = Some(PathBuf::from(val));
+                }
                 "--include-std" => this.include_std = true,
                 "--include-core" => this.include_core = true,
                 "-n" | "--negate" => this.negate = true,
@@ -1314,12 +1425,24 @@ options:
             }
         }
 
-        this.source = source.ok_or_else(|| {
-            (format!(
-                "the following required argument was not provided: <SOURCE>\n\n{}",
-                help_text(bin_name)
-            ), 2)
-        })?;
+        let mut positionals = positionals.into_iter();
+        if this.sources.is_empty() {
+            let source = positionals.next().ok_or_else(|| {
+                (format!(
+                    "the following required argument was not provided: <SOURCE>\n\n{}",
+                    help_text(bin_name)
+                ), 2)
+            })?;
+            this.sources.push(PathBuf::from(source));
+        }
+        this.macros.extend(positionals);
+
+        if this.sources.len() > 1 && !this.in_place && this.out_dir.is_none() {
+            return Err((
+                "several sources require --out-dir or --in-place".to_string(),
+                2,
+            ));
+        }
 
         if let Some(bad) = this.macros.iter().find(|it| it.ends_with('!')) {
             return Err((
@@ -1329,6 +1452,54 @@ options:
         }
 
         return Ok(this);
+    }
+}
+
+mod output {
+    use super::{
+        ExpandemError,
+        Options,
+    };
+    use std::fs;
+    use std::path::{
+        Component,
+        Path,
+        PathBuf,
+    };
+
+    pub(super) fn write(
+        options: &Options,
+        source: &Path,
+        output: &str,
+    ) -> Result<(), ExpandemError> {
+        if options.in_place {
+            return fs::write(source, output).map_err(ExpandemError::wrap);
+        }
+        let Some(dir) = &options.out_dir
+        else {
+            print!("{output}");
+            return Ok(());
+        };
+
+        let destination =
+            dir.join(relative_to_cwd(source).map_err(ExpandemError::wrap)?);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(ExpandemError::wrap)?;
+        }
+        return fs::write(destination, output).map_err(ExpandemError::wrap);
+    }
+
+    /// Sources outside the current directory keep their full path, so no
+    /// destination escapes the output directory.
+    fn relative_to_cwd(source: &Path) -> std::io::Result<PathBuf> {
+        let source = fs::canonicalize(source)?;
+        let cwd = fs::canonicalize(std::env::current_dir()?)?;
+        return Ok(source
+            .strip_prefix(&cwd)
+            .unwrap_or(&source)
+            .components()
+            .filter(|it| matches!(it, Component::Normal(_)))
+            .collect());
     }
 }
 

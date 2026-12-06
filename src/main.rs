@@ -19,11 +19,16 @@ fn main() {
         }
     };
 
-    match expandem::expand(options) {
-        Ok(it) => print!("{}", it),
-        Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(1);
+    let mut failed = false;
+    expandem::expand(&options, |source, output| {
+        let written =
+            output.and_then(|it| expandem::write_output(&options, source, &it));
+        if let Err(err) = written {
+            eprintln!("{}: {err}", source.display());
+            failed = true;
         }
-    };
+    });
+    if failed {
+        std::process::exit(1);
+    }
 }
