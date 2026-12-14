@@ -481,6 +481,98 @@ fn unexpanded() { example!(return { untouched }); }
         assert!(matches!(returned.expr(), Some(ast::Expr::Literal(_))));
     }
 
+    /// Runs the `--fix` cleanup on `source` as the single file of a crate.
+    fn fixed(source: &str) -> String {
+        let (mut db, files) = RootDatabase::with_many_files(&format!(
+            "//- /main.rs crate:main\n{source}"
+        ));
+        let file_id = files[0].file_id(&db);
+        let source = db.file_text(file_id).text(&db).to_string();
+        return simplify_path_prefixes(
+            simplify_syntax(source),
+            &mut db,
+            file_id,
+        );
+    }
+
+    struct Unparenthesize;
+
+    impl syn::visit_mut::VisitMut for Unparenthesize {
+        fn visit_expr_mut(
+            &mut self,
+            expr: &mut syn::Expr,
+        ) {
+            while let syn::Expr::Paren(parens) = expr {
+                *expr = (*parens.expr).clone();
+            }
+            syn::visit_mut::visit_expr_mut(self, expr);
+        }
+
+        fn visit_type_mut(
+            &mut self,
+            ty: &mut syn::Type,
+        ) {
+            while let syn::Type::Paren(parens) = ty {
+                *ty = (*parens.elem).clone();
+            }
+            syn::visit_mut::visit_type_mut(self, ty);
+        }
+    }
+
+    fn syn_ast(source: &str) -> syn::File {
+        use syn::visit_mut::VisitMut;
+
+        let mut file = syn::parse_file(source)
+            .unwrap_or_else(|error| panic!("{error}\n{source}"));
+        Unparenthesize.visit_file_mut(&mut file);
+        return file;
+    }
+
+    fn assert_fix_preserves_syntax(source: &str) -> String {
+        let output = fixed(source);
+        assert!(
+            syn_ast(source) == syn_ast(&output),
+            "{source}\n=>\n{output}"
+        );
+        return output;
+    }
+
+    #[test]
+    fn keeps_parentheses_around_block_like_callees_at_statement_start() {
+        let cases = [
+            "fn tail(x: u8) -> bool { ({ use super::*; f })(x) }",
+            "fn ret(x: u8) -> bool { return ({ use super::*; f })(x); }",
+            "fn init(x: u8) { let y = ({ use super::*; f })(x); }",
+            "fn cond(x: u8) { if !(({ use super::*; f })(x)) { return; } }",
+            "fn branch(c: bool, x: u8) -> bool { (if c { f } else { g })(x) }",
+            "fn arm(m: u8, x: u8) -> bool { (match m { _ => f })(x) }",
+            "fn closure(x: u8) -> u8 { (|v| v)(x) }",
+            "fn method(s: &str) { ({ s }).len(); }",
+            "fn stmt(x: u8) { (unsafe { f })(x); (loop { break f })(x); }",
+            "fn nested(s: &str) { ({ s }.len()); (m! { f })(1); }",
+            "fn field(t: (u8,)) -> u8 { ({ t }).0 }",
+            "fn index(v: [u8; 1]) -> u8 { ({ v })[0] }",
+            "fn binary(a: u8) -> u8 { ({ a }) - 1 }",
+            "fn cast(a: u8) -> u32 { ({ a }) as u32 }",
+            "fn in_arm(m: u8, x: u8) -> bool { match m { _ => ({ f })(x) } }",
+            "fn callees(a: u8, b: u8) { (a + b)(1); (a..b)(1); (a = b)(1); }",
+            "fn cast_callee(x: u8) -> bool { (f as fn(u8) -> bool)(x) }",
+            "fn sum(a: u8, b: u8) -> u8 { (a + b).f() }",
+        ];
+        for source in cases {
+            assert_fix_preserves_syntax(source);
+        }
+    }
+
+    #[test]
+    fn removes_redundant_parentheses_away_from_statement_start() {
+        let output = assert_fix_preserves_syntax(
+            "fn plain(b: u8) { let a = (b); let c = ({ b }).f(); }",
+        );
+        assert!(output.contains("let a = b;"), "{output}");
+        assert!(output.contains("let c = { b }.f();"), "{output}");
+    }
+
     fn simplified_paths(fixture: &str) -> SourceFile {
         let (mut db, files) = RootDatabase::with_many_files(fixture);
         let file_id = files[0].file_id(&db);

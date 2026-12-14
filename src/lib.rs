@@ -130,6 +130,7 @@ mod internal {
             self,
             HasAttrs,
             HasGenericArgs,
+            RangeItem,
         },
     };
     use ra_ap_vfs::{
@@ -352,6 +353,7 @@ mod internal {
                         .filter(|(expr, parent)| {
                             parens.attrs().next().is_none()
                                 && !expr.needs_parens_in_place_of(parent, &node)
+                                && !needs_parens_at_statement_start(&node, expr)
                         })
                         .and_then(|_| {
                             parens.l_paren_token().zip(parens.r_paren_token())
@@ -394,6 +396,90 @@ mod internal {
             }
             edits.finish().apply(&mut output);
         }
+    }
+
+    /// Rust parses a block-like expression that starts a statement, a tail
+    /// expression, or a match arm body as that whole statement, so
+    /// `({ f })(x)` must not become `{ f }(x)` and `({ s }).len()` must not
+    /// become `{ s }.len()`.
+    fn needs_parens_at_statement_start(
+        parens: &SyntaxNode,
+        expr: &ast::Expr,
+    ) -> bool {
+        let mut node = parens.clone();
+        let mut is_operand = false;
+        let start = loop {
+            let Some(parent) = node.parent()
+            else {
+                return false;
+            };
+            let Some(parent_expr) = ast::Expr::cast(parent.clone())
+            else {
+                break parent;
+            };
+            if leftmost_operand(&parent_expr)
+                .is_none_or(|operand| operand.syntax() != &node)
+            {
+                return false;
+            }
+            is_operand = true;
+            node = parent;
+        };
+        // An expression child of these is never a non-tail statement.
+        if !(ast::ExprStmt::can_cast(start.kind())
+            || ast::StmtList::can_cast(start.kind())
+            || ast::MatchArm::can_cast(start.kind()))
+        {
+            return false;
+        }
+
+        // A whole statement may be block-like; its leftmost operand may not.
+        let mut first = if is_operand {
+            Some(expr.clone())
+        }
+        else {
+            leftmost_operand(expr)
+        };
+        while let Some(it) = first {
+            if is_block_like(&it) {
+                return true;
+            }
+            first = leftmost_operand(&it);
+        }
+        return false;
+    }
+
+    /// The operand printed first, if it is not delimited by the expression.
+    fn leftmost_operand(expr: &ast::Expr) -> Option<ast::Expr> {
+        return match expr {
+            ast::Expr::AwaitExpr(it) => it.expr(),
+            ast::Expr::BinExpr(it) => it.lhs(),
+            ast::Expr::CallExpr(it) => it.expr(),
+            ast::Expr::CastExpr(it) => it.expr(),
+            ast::Expr::FieldExpr(it) => it.expr(),
+            ast::Expr::IndexExpr(it) => it.base(),
+            ast::Expr::MethodCallExpr(it) => it.receiver(),
+            ast::Expr::RangeExpr(it) => it.start(),
+            ast::Expr::TryExpr(it) => it.expr(),
+            _ => None,
+        };
+    }
+
+    /// Expressions that form a complete statement without a semicolon.
+    fn is_block_like(expr: &ast::Expr) -> bool {
+        return match expr {
+            ast::Expr::BlockExpr(_)
+            | ast::Expr::ForExpr(_)
+            | ast::Expr::IfExpr(_)
+            | ast::Expr::LoopExpr(_)
+            | ast::Expr::MatchExpr(_)
+            | ast::Expr::WhileExpr(_) => true,
+            ast::Expr::MacroExpr(it) => it
+                .macro_call()
+                .and_then(|call| call.token_tree())
+                .is_some_and(|tree| tree.l_curly_token().is_some()),
+            _ => false,
+        };
     }
 
     fn redundant_return_block_delimiters(
