@@ -2,12 +2,29 @@
 
 pub use failure::ExpandemError;
 
+#[cfg(unix)]
+mod daemon;
+mod prettify;
 #[cfg(test)]
 mod tests;
+mod workspace;
 
 const DEFAULT_MAX_EXPANSION_DEPTH: usize = 128;
 
-#[derive(Debug, Clone)]
+/// What the command line asks for.
+#[derive(Debug)]
+pub enum Action {
+    /// Expand sources, see [`expand`].
+    Expand(Options),
+
+    /// Stop every running daemon, see [`stop_daemons`].
+    StopDaemons,
+
+    /// Become the daemon listening on a socket, see [`serve_daemon`].
+    ServeDaemon(std::path::PathBuf),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Options {
     /// Source files to transform. Files sharing a Cargo workspace share one
     /// analysis of it.
@@ -50,10 +67,15 @@ pub struct Options {
 
     /// Maximum nesting depth of selected macro expansions.
     pub max_depth: usize,
+
+    /// Keep the analysis in a background process and reuse it in later runs.
+    /// Starts the current executable with arguments that [`parse_options`]
+    /// turns into [`Action::ServeDaemon`].
+    pub daemon: bool,
 }
 
-/// Expands every source of `options`, handing each result to `sink` as soon
-/// as it is ready.
+/// Expands every source of `options`, handing the results to `sink` as soon
+/// as those of a workspace are ready.
 pub fn expand(
     options: &Options,
     sink: impl FnMut(&std::path::Path, Result<String, ExpandemError>),
@@ -71,19 +93,71 @@ pub fn write_output(
     return output::write(options, source, output);
 }
 
+/// Stops every daemon started with [`Options::daemon`].
+pub fn stop_daemons() -> Result<(), ExpandemError> {
+    return daemon::stop();
+}
+
+/// Answers requests on `socket` until stopped, idle for some time, or at its request limit.
+pub fn serve_daemon(socket: &std::path::Path) -> Result<(), ExpandemError> {
+    return daemon::serve(socket);
+}
+
 pub fn parse_options(
     bin_name: Option<&str>,
     args: impl Iterator<Item = String>,
-) -> Result<Options, (String, i32)> {
+) -> Result<Action, (String, i32)> {
     return args::parse(bin_name, args);
+}
+
+#[cfg(not(unix))]
+mod daemon {
+    use super::{
+        ExpandemError,
+        Options,
+    };
+    use std::path::{
+        Path,
+        PathBuf,
+    };
+
+    pub(crate) const SERVE_FLAG: &str = "--serve-daemon";
+
+    const UNSUPPORTED: &str = "the daemon requires a Unix system";
+
+    pub(crate) struct Limits;
+
+    impl Limits {
+        pub(crate) fn from_env() -> Result<Self, String> {
+            return Ok(Limits);
+        }
+    }
+
+    pub(crate) fn request(
+        _: Vec<PathBuf>,
+        _: &Options,
+    ) -> Result<Vec<(usize, Result<String, String>)>, ExpandemError> {
+        return ExpandemError::fail(UNSUPPORTED);
+    }
+
+    pub(crate) fn stop() -> Result<(), ExpandemError> {
+        return ExpandemError::fail(UNSUPPORTED);
+    }
+
+    pub(crate) fn serve(_: &Path) -> Result<(), ExpandemError> {
+        return ExpandemError::fail(UNSUPPORTED);
+    }
 }
 
 mod internal {
     use super::*;
     use std::fmt::Display;
 
+    use crate::prettify::prettify_macro_expansion;
+    use crate::workspace::Workspace;
     use ast::MacroCall;
     use log::{
+        error,
         trace,
         warn,
     };
@@ -100,6 +174,7 @@ mod internal {
         TextEdit,
         TextRange,
     };
+    use ra_ap_ide_db::FxHashSet;
     use ra_ap_ide_db::base_db::{
         CrateOrigin,
         LangCrateOrigin,
@@ -107,19 +182,7 @@ mod internal {
         relevant_crates,
     };
     use ra_ap_ide_db::prime_caches::parallel_prime_caches;
-    use ra_ap_ide_db::syntax_helpers::{
-        LexedStr,
-        prettify_macro_expansion,
-    };
-    use ra_ap_load_cargo::{
-        LoadCargoConfig,
-        ProcMacroServerChoice,
-        load_workspace_at,
-    };
-    use ra_ap_project_model::{
-        CargoConfig,
-        RustLibSource,
-    };
+    use ra_ap_ide_db::syntax_helpers::LexedStr;
     use ra_ap_syntax::{
         AstNode,
         NodeOrToken,
@@ -136,13 +199,17 @@ mod internal {
     use ra_ap_vfs::{
         AbsPathBuf,
         FileId,
-        Vfs,
         VfsPath,
     };
     use std::collections::VecDeque;
     use std::fs;
     use std::ops::Range;
+    use std::panic::resume_unwind;
     use std::path::Path;
+    use std::sync::atomic::{
+        AtomicUsize,
+        Ordering,
+    };
 
     fn substr(it: impl Display) -> String {
         let max = 30;
@@ -171,41 +238,83 @@ mod internal {
             }
         }
 
-        while let Some((source, path)) = pending.pop_front() {
-            trace!("creating workspace");
-            let mut workspace = match Workspace::load(&path, options) {
-                Ok(it) => it,
-                Err(err) => {
-                    sink(source, Err(err));
-                    continue;
-                }
-            };
-            let Some((file_id, _)) =
-                workspace.vfs.file_id(&VfsPath::from(path))
-            else {
-                sink(
-                    source,
-                    Err(ExpandemError::of_str(
-                        "not a source file owned by its discovered workspace",
-                    )),
-                );
-                continue;
-            };
-
-            // Every other pending file this workspace owns reuses its analysis.
-            let mut files = vec![(source, file_id)];
-            pending.retain(|(source, path)| {
-                match workspace.vfs.file_id(&VfsPath::from(path.clone())) {
-                    Some((file_id, _)) => {
-                        files.push((*source, file_id));
-                        false
+        while !pending.is_empty() {
+            if options.daemon {
+                let paths =
+                    pending.iter().map(|(_, it)| it.clone().into()).collect();
+                match daemon::request(paths, options) {
+                    Ok(response) => {
+                        let mut index = 0..;
+                        let mut unanswered = pending.clone();
+                        unanswered.retain(|_| {
+                            let index = index.next();
+                            !response.iter().any(|(it, _)| Some(*it) == index)
+                        });
+                        for (index, result) in response {
+                            sink(
+                                pending[index].0,
+                                result.map_err(ExpandemError::of_string),
+                            );
+                        }
+                        pending = unanswered;
+                        continue;
                     }
-                    None => true,
+                    Err(err) => {
+                        error!("continuing without the daemon: {err}");
+                    }
                 }
-            });
-
-            workspace.expand(&files, options, &mut sink);
+            }
+            expand_next(
+                &mut Workspace::new(),
+                &mut pending,
+                options,
+                &mut sink,
+            );
         }
+    }
+
+    /// Expands the first of the `pending` sources and every other one its
+    /// workspace owns, and removes them from `pending`.
+    pub(crate) fn expand_next<S: Copy + Sync>(
+        workspace: &mut Workspace,
+        pending: &mut VecDeque<(S, AbsPathBuf)>,
+        options: &Options,
+        sink: &mut impl FnMut(S, Result<String, ExpandemError>),
+    ) {
+        let paths =
+            pending.iter().map(|(_, it)| it.clone()).collect::<Vec<_>>();
+        let Some((source, path)) = pending.pop_front()
+        else {
+            return;
+        };
+        if let Err(err) = workspace.refresh(&paths, options) {
+            sink(source, Err(err));
+            return;
+        }
+        let Some((file_id, _)) = workspace.vfs.file_id(&VfsPath::from(path))
+        else {
+            sink(
+                source,
+                Err(ExpandemError::of_str(
+                    "not a source file owned by its discovered workspace",
+                )),
+            );
+            return;
+        };
+
+        // Every other pending file this workspace owns reuses its analysis.
+        let mut files = vec![(source, file_id)];
+        pending.retain(|(source, path)| {
+            match workspace.vfs.file_id(&VfsPath::from(path.clone())) {
+                Some((file_id, _)) => {
+                    files.push((*source, file_id));
+                    false
+                }
+                None => true,
+            }
+        });
+
+        workspace.expand(&files, options, sink);
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -232,11 +341,6 @@ mod internal {
 
         trace!("ekran...");
         return ctx.ekran();
-    }
-
-    struct Workspace {
-        db: RootDatabase,
-        vfs: Vfs,
     }
 
     struct Context<'db> {
@@ -540,15 +644,130 @@ mod internal {
             .any(|index| lexed.text_start(index) == left.text().len());
     }
 
-    /// Leaves the text of `file_id` in `db` unchanged.
+    /// Shortens paths in the outputs of `files`, analysing each output in place
+    /// of its file. Leaves the files in `db` unchanged.
     pub(super) fn simplify_path_prefixes(
-        mut output: String,
         db: &mut RootDatabase,
+        files: &mut [(FileId, String)],
+    ) {
+        for group in independent_groups(db, files) {
+            let originals = group
+                .iter()
+                .map(|&it| db.file_text(files[it].0).text(db).clone())
+                .collect::<Vec<_>>();
+            for &it in &group {
+                db.set_file_text(files[it].0, &files[it].1);
+            }
+            let edits = parallel_map(db, &group, |db, &it| {
+                path_prefix_edits(db, files[it].0, &files[it].1)
+            });
+            for ((it, edits), original) in
+                group.into_iter().zip(edits).zip(originals)
+            {
+                db.set_file_text(files[it].0, &original);
+                edits.apply(&mut files[it].1);
+            }
+        }
+    }
+
+    /// Splits `files` into groups, by index. Within a group, no file belongs to
+    /// a crate that a crate of another file depends on, so replacing the text
+    /// of one does not affect the analysis of the others.
+    fn independent_groups(
+        db: &RootDatabase,
+        files: &[(FileId, String)],
+    ) -> Vec<Vec<usize>> {
+        #[derive(Default)]
+        struct Group {
+            files: Vec<usize>,
+            crates: FxHashSet<ra_ap_ide_db::base_db::Crate>,
+            dependencies: FxHashSet<ra_ap_ide_db::base_db::Crate>,
+        }
+
+        let sema = Semantics::new(db);
+        let mut groups = Vec::<Group>::new();
+        for (index, &(file_id, _)) in files.iter().enumerate() {
+            let crates = sema
+                .file_to_module_defs(file_id)
+                .map(|it| it.krate(db).into())
+                .collect::<FxHashSet<ra_ap_ide_db::base_db::Crate>>();
+            let dependencies = crates
+                .iter()
+                .flat_map(|it| it.transitive_deps(db))
+                .collect::<FxHashSet<_>>();
+            // Nothing is known about a file without crates; keep it alone.
+            let group = groups.iter_mut().find(|it| {
+                !crates.is_empty()
+                    && !it.crates.is_empty()
+                    && it.crates.is_disjoint(&dependencies)
+                    && it.dependencies.is_disjoint(&crates)
+            });
+            let group = match group {
+                Some(it) => it,
+                None => groups.push_mut(Group::default()),
+            };
+            group.files.push(index);
+            group.crates.extend(crates);
+            group.dependencies.extend(dependencies);
+        }
+        return groups.into_iter().map(|it| it.files).collect();
+    }
+
+    /// Results are in the order of `items`.
+    fn parallel_map<T: Sync, R: Send>(
+        db: &RootDatabase,
+        items: &[T],
+        map: impl Fn(&RootDatabase, &T) -> R + Sync,
+    ) -> Vec<R> {
+        /// That of the main thread; rust-analyzer recurses deeply.
+        const STACK_SIZE: usize = 8 * 1024 * 1024;
+
+        if let [item] = items {
+            return vec![map(db, item)];
+        }
+        let next = AtomicUsize::new(0);
+        let (next, map) = (&next, &map);
+        let work = |db: RootDatabase| {
+            let mut results = Vec::new();
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(index)
+                else {
+                    return results;
+                };
+                results.push((index, map(&db, item)));
+            }
+        };
+        let mut results = std::thread::scope(|scope| {
+            let threads = (0..items.len().min(threads()))
+                .map(|_| {
+                    let db = db.clone();
+                    std::thread::Builder::new()
+                        .stack_size(STACK_SIZE)
+                        .spawn_scoped(scope, move || work(db))
+                        .expect("failed to spawn thread")
+                })
+                .collect::<Vec<_>>();
+            threads
+                .into_iter()
+                .flat_map(|it| it.join().unwrap_or_else(|it| resume_unwind(it)))
+                .collect::<Vec<_>>()
+        });
+        results.sort_unstable_by_key(|(index, _)| *index);
+        return results.into_iter().map(|(_, it)| it).collect();
+    }
+
+    fn threads() -> usize {
+        return std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get);
+    }
+
+    fn path_prefix_edits(
+        db: &RootDatabase,
         file_id: FileId,
-    ) -> String {
-        let original = db.file_text(file_id).text(db).clone();
-        db.set_file_text(file_id, &output);
-        let edits = ra_ap_hir::attach_db(&*db, || {
+        output: &str,
+    ) -> TextEdit {
+        return ra_ap_hir::attach_db(db, || {
             let sema = Semantics::new(db);
             let root = sema.parse_guess_edition(file_id);
             let mut edits = TextEdit::builder();
@@ -651,10 +870,6 @@ mod internal {
 
             return edits.finish();
         });
-        // Later files of the batch are analysed against the original source.
-        db.set_file_text(file_id, &original);
-        edits.apply(&mut output);
-        return output;
     }
 
     pub(super) fn unwrap_literal_true_branches(mut output: String) -> String {
@@ -825,88 +1040,43 @@ mod internal {
     }
 
     impl Workspace {
-        fn load(
-            source: &AbsPathBuf,
-            options: &Options,
-        ) -> Result<Self, ExpandemError> {
-            trace!("reading workspace: {source}");
-
-            let cargo_config = CargoConfig {
-                sysroot: Some(RustLibSource::Discover),
-                all_targets: true,
-                ..Default::default()
-            };
-
-            let load_config = LoadCargoConfig {
-                load_out_dirs_from_check: !options.skip_build_scripts,
-                prefill_caches: false,
-                num_worker_threads: 1,
-                proc_macro_processes: 1,
-                with_proc_macro_server: if !options.skip_proc_macros {
-                    match options.proc_macro_srv.as_deref() {
-                        Some(path) => ProcMacroServerChoice::Explicit(
-                            AbsPathBuf::assert_utf8(
-                                fs::canonicalize(path)
-                                    .map_err(ExpandemError::wrap)?,
-                            ),
-                        ),
-                        None => ProcMacroServerChoice::Sysroot,
-                    }
-                }
-                else {
-                    ProcMacroServerChoice::None
-                },
-            };
-
-            let (db, vfs, _proc_macro) = load_workspace_at(
-                source.as_ref(),
-                &cargo_config,
-                &load_config,
-                &|_| {},
-            )
-            .map_err(|it| ExpandemError::Other(it.into_boxed_dyn_error()))?;
-            trace!("workspace loaded");
-
-            return Ok(Workspace { db, vfs });
-        }
-
-        fn expand(
+        fn expand<S: Copy + Sync>(
             &mut self,
-            files: &[(&Path, FileId)],
+            files: &[(S, FileId)],
             options: &Options,
-            sink: &mut impl FnMut(&Path, Result<String, ExpandemError>),
+            sink: &mut impl FnMut(S, Result<String, ExpandemError>),
         ) {
             prime_dependencies(
                 &self.db,
                 files.iter().map(|&(_, file_id)| file_id),
             );
 
-            if !options.fix {
-                for &(source, file_id) in files {
-                    sink(source, expand_file(&self.db, file_id, options));
-                }
-                return;
-            }
-
             // `--fix` edits the database; expand every file before that so
             // none of them invalidates the analysis the others need.
-            let outputs = files
-                .iter()
-                .map(|&(source, file_id)| {
-                    (source, file_id, expand_file(&self.db, file_id, options))
-                })
-                .collect::<Vec<_>>();
-            for (source, file_id, output) in outputs {
-                sink(
-                    source,
-                    output.map(|it| {
-                        simplify_path_prefixes(
-                            simplify_syntax(it),
-                            &mut self.db,
-                            file_id,
-                        )
-                    }),
-                );
+            let outputs = parallel_map(&self.db, files, |db, &(_, file_id)| {
+                let output = expand_file(db, file_id, options)?;
+                return Ok(if options.fix {
+                    simplify_syntax(output)
+                }
+                else {
+                    output
+                });
+            });
+
+            let mut expanded = Vec::with_capacity(files.len());
+            for (&(source, file_id), output) in files.iter().zip(outputs) {
+                match output {
+                    Ok(it) => expanded.push((source, (file_id, it))),
+                    Err(err) => sink(source, Err(err)),
+                }
+            }
+            let (sources, mut outputs): (Vec<_>, Vec<_>) =
+                expanded.into_iter().unzip();
+            if options.fix {
+                simplify_path_prefixes(&mut self.db, &mut outputs);
+            }
+            for (source, (_, output)) in sources.into_iter().zip(outputs) {
+                sink(source, Ok(output));
             }
         }
     }
@@ -925,8 +1095,7 @@ mod internal {
         scope.sort_unstable();
         scope.dedup();
 
-        let threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get);
+        let threads = threads();
         trace!("priming {} crates on {threads} threads", scope.len());
         parallel_prime_caches(db, &scope, threads, &|_| {});
     }
@@ -969,7 +1138,7 @@ mod internal {
                     trace!("prettify_macro_expansion: {expanded}");
                     prettify_macro_expansion(
                         self.sema.db,
-                        expanded.clone(),
+                        expanded,
                         macro_file.expansion_span_map(self.sema.db),
                         (*krate).into(),
                     )
@@ -1388,8 +1557,10 @@ mod internal {
 
 mod args {
     use super::{
+        Action,
         DEFAULT_MAX_EXPANSION_DEPTH,
         Options,
+        daemon,
     };
     use std::collections::BTreeSet;
     use std::path::PathBuf;
@@ -1417,9 +1588,18 @@ options:
       --skip-build-scripts       skip running build.rs scripts and proc macros.
       --skip-proc-macros         do not start the proc-macro server or expand proc macros.
       --proc-macro-srv <PATH>    path to rust-analyzer's proc-macro server.
-      --fix                      simplify branches, return blocks, parentheses, and paths.
+  -x, --fix                      simplify branches, return blocks, parentheses, and paths.
       --max-depth <N>            maximum expansion depth.
+  -d, --daemon                   keep the analysis in a background process, to make later runs faster.
+                                 every run still rereads all inputs. the daemon runs until --stop-daemon,
+                                 unless limited by the environment variables below.
+      --stop-daemon              stop all background processes.
   -h, --help                     print help.
+
+environment:
+  EXPANDEM_DAEMON_IDLE_SECS      seconds without requests after which a daemon exits. default 0, never.
+  EXPANDEM_DAEMON_MAX_REQUESTS   requests after which a daemon exits to free memory; the next run starts a new
+                                 one and is slow. default 0, never.
 
   Version: ", env!("CARGO_PKG_VERSION"));
 
@@ -1435,7 +1615,7 @@ options:
     pub(super) fn parse(
         bin_name: Option<&str>,
         args: impl Iterator<Item = String>,
-    ) -> Result<Options, (String, i32)> {
+    ) -> Result<Action, (String, i32)> {
         let mut positionals = Vec::new();
         let mut this = Options {
             sources: Vec::new(),
@@ -1450,6 +1630,7 @@ options:
             fix: false,
             proc_macro_srv: None,
             max_depth: DEFAULT_MAX_EXPANSION_DEPTH,
+            daemon: false,
         };
 
         let mut positional_only = false;
@@ -1465,6 +1646,14 @@ options:
                 "-h" | "--help" => return Err((help_text(bin_name), 0)),
                 "--" => positional_only = true,
                 "-i" | "--in-place" => this.in_place = true,
+                "-d" | "--daemon" => this.daemon = true,
+                "--stop-daemon" => return Ok(Action::StopDaemons),
+                daemon::SERVE_FLAG => {
+                    let val = args.next().ok_or_else(|| {
+                        (format!("{arg} requires a value"), 2)
+                    })?;
+                    return Ok(Action::ServeDaemon(PathBuf::from(val)));
+                }
                 "-f" | "--file" => {
                     let val = args.next().ok_or_else(|| {
                         (format!("{arg} requires a value"), 2)
@@ -1482,7 +1671,7 @@ options:
                 "-n" | "--negate" => this.negate = true,
                 "--skip-build-scripts" => this.skip_build_scripts = true,
                 "--skip-proc-macros" => this.skip_proc_macros = true,
-                "--fix" => this.fix = true,
+                "-x" | "--fix" => this.fix = true,
                 "--proc-macro-srv" => {
                     let val = args.next().ok_or_else(|| {
                         ("--proc-macro-srv requires a value".to_string(), 2)
@@ -1523,6 +1712,10 @@ options:
         }
         this.macros.extend(positionals);
 
+        if this.daemon {
+            daemon::Limits::from_env().map_err(|it| (it, 2))?;
+        }
+
         if this.sources.len() > 1 && !this.in_place && this.out_dir.is_none() {
             return Err((
                 "several sources require --out-dir or --in-place".to_string(),
@@ -1537,7 +1730,7 @@ options:
             ));
         }
 
-        return Ok(this);
+        return Ok(Action::Expand(this));
     }
 }
 
@@ -1599,13 +1792,13 @@ mod failure {
     #[derive(Debug)]
     pub enum ExpandemError {
         ExpandemError(String),
-        Other(Box<dyn Error>),
+        Other(Box<dyn Error + Send + Sync>),
     }
 
     impl ExpandemError {
         pub(crate) fn wrap<E>(it: E) -> Self
         where
-            E: Error + 'static,
+            E: Error + Send + Sync + 'static,
         {
             return ExpandemError::Other(Box::new(it));
         }

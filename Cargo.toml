@@ -1,6 +1,6 @@
 [package]
 name = "expandem"
-version = "0.5.1"
+version = "0.6.0"
 authors = ["Koosha H <git@koosha.io>"]
 license = "AGPL-3.0-only"
 description = "Selective macro expansion powered by rust-analyzer"
@@ -24,17 +24,26 @@ incremental = true
 lto = "off"
 
 [dependencies]
-log = "0.4"
+crossbeam-channel = "0.5"
 env_logger = "0.11"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
-ra_ap_hir = "0.0.370"
-ra_ap_ide = "0.0.370"
-ra_ap_ide_db = "0.0.370"
-ra_ap_load-cargo = "0.0.370"
-ra_ap_project_model = "0.0.370"
-ra_ap_syntax = "0.0.370"
-ra_ap_vfs = "0.0.370"
+ra_ap_hir = "0.0.373"
+ra_ap_hir_expand = "0.0.373"
+ra_ap_ide = "0.0.373"
+ra_ap_ide_db = "0.0.373"
+ra_ap_load-cargo = "0.0.373"
+ra_ap_proc_macro_api = "0.0.373"
+ra_ap_project_model = "0.0.373"
+ra_ap_syntax = "0.0.373"
+ra_ap_vfs = "0.0.373"
+ra_ap_vfs-notify = "0.0.373"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
-ra_ap_test_fixture = "0.0.370"
+ra_ap_test_fixture = "0.0.373"
 syn = { version = "3", features = ["full", "visit-mut", "extra-traits"] }

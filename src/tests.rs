@@ -26,10 +26,11 @@ mod tests {
     use std::path::PathBuf;
 
     fn parse(args: &[&str]) -> Result<crate::Options, (String, i32)> {
-        return crate::parse_options(
-            None,
-            args.iter().map(|it| (*it).to_owned()),
-        );
+        let args = args.iter().map(|it| (*it).to_owned());
+        return crate::parse_options(None, args).map(|it| match it {
+            crate::Action::Expand(options) => options,
+            other => panic!("expected options, got {other:?}"),
+        });
     }
 
     #[test]
@@ -488,11 +489,9 @@ fn unexpanded() { example!(return { untouched }); }
         ));
         let file_id = files[0].file_id(&db);
         let source = db.file_text(file_id).text(&db).to_string();
-        return simplify_path_prefixes(
-            simplify_syntax(source),
-            &mut db,
-            file_id,
-        );
+        let mut files = [(file_id, simplify_syntax(source))];
+        simplify_path_prefixes(&mut db, &mut files);
+        return std::mem::take(&mut files[0].1);
     }
 
     struct Unparenthesize;
@@ -577,7 +576,9 @@ fn unexpanded() { example!(return { untouched }); }
         let (mut db, files) = RootDatabase::with_many_files(fixture);
         let file_id = files[0].file_id(&db);
         let source = db.file_text(file_id).text(&db).to_string();
-        let output = simplify_path_prefixes(source, &mut db, file_id);
+        let mut files = [(file_id, source)];
+        simplify_path_prefixes(&mut db, &mut files);
+        let [(_, output)] = files;
         let parsed = SourceFile::parse(&output, Edition::CURRENT);
         assert!(parsed.errors().is_empty(), "{output}");
         return parsed.tree();
@@ -705,9 +706,7 @@ impl<T> Container<T> { pub const ID: u8 = 1; }
 struct Unit;
 "#,
         );
-        let options =
-            crate::parse_options(None, ["main.rs".to_owned()].into_iter())
-                .unwrap();
+        let options = parse(&["main.rs"]).unwrap();
         let output = expand_file(&db, files[0].file_id(&db), &options).unwrap();
 
         assert!(
