@@ -1083,6 +1083,66 @@ struct Derive;
         assert!(!output.contains("#["), "{output}");
         assert_eq!(output.matches("struct Derive").count(), 2, "{output}");
     }
+
+    #[test]
+    fn drops_attributes_removed_by_an_attribute_macro() {
+        // `input_replace` replaces the item with its argument.
+        let output = expanded(
+            r#"
+//- proc_macros: identity, input_replace
+//- minicore: derive, clone
+//- /main.rs crate:main
+#[proc_macros::input_replace(struct Unit;)]
+#[proc_macros::identity]
+#[derive(Clone)]
+#[cfg_attr(all(), derive(Clone))]
+struct Unit;
+"#,
+            &["proc_macros::input_replace"],
+        );
+        assert_eq!(output.trim(), "struct Unit;");
+    }
+
+    #[test]
+    fn keeps_attributes_an_attribute_macro_does_not_see() {
+        let fixture = r#"
+//- proc_macros: input_replace
+//- minicore: derive, clone, copy
+//- /main.rs crate:main
+#[derive(Clone)]
+#[cfg_attr(all(), derive(Copy))]
+#[proc_macros::input_replace(struct Unit;)]
+#[cfg(not(absent))]
+#[cfg_attr(absent, derive(Clone))]
+struct Unit;
+"#;
+        let kept = "#[derive(Clone)]\n#[derive(Copy)]\n#[cfg(not(absent))]\n\
+                    #[cfg_attr(absent, derive(Clone))]\nstruct Unit;";
+        let selector = "proc_macros::input_replace";
+        assert_eq!(expanded(fixture, &[selector]).trim(), kept);
+        assert_eq!(
+            expanded(fixture, &[selector, "--include-core"]).trim(),
+            kept,
+        );
+    }
+
+    #[test]
+    fn keeps_attributes_passed_on_by_an_attribute_macro_once() {
+        let output = expanded(
+            r#"
+//- proc_macros: identity, input_replace
+//- minicore: derive, clone
+//- /main.rs crate:main
+#[proc_macros::identity]
+#[proc_macros::input_replace()]
+#[cfg_attr(all(), derive(Clone))]
+struct Unit;
+"#,
+            &["proc_macros::identity"],
+        );
+        assert_eq!(output.matches("input_replace").count(), 1, "{output}");
+        assert_eq!(output.matches("derive(Clone)").count(), 1, "{output}");
+    }
 }
 
 #[cfg(test)]

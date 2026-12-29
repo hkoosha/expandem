@@ -70,11 +70,6 @@ first example twice does not create `foo_exp_exp.rs`.
 
 The last `:` starts the suffix. If the glob itself has one, end it with another.
 
-### TODO
-
-- Currently if a procedural macro is consumed by another one, the later ones are
-  not dropped from the output as they should be.
-
 ### Options
 
 ```shell
@@ -133,4 +128,3 @@ Environment:
                                 memory; the next run starts a new one and is
                                 slow. Default 0, never
 ```
-

@@ -217,6 +217,7 @@ mod internal {
         PathResolution,
         ScopeDef,
     };
+    use ra_ap_hir_expand::attrs::expand_cfg_attr;
     use ra_ap_ide::{
         Edition,
         RootDatabase,
@@ -261,8 +262,12 @@ mod internal {
         BTreeSet,
         VecDeque,
     };
+    use std::convert::Infallible;
     use std::fs;
-    use std::ops::Range;
+    use std::ops::{
+        ControlFlow,
+        Range,
+    };
     use std::panic::resume_unwind;
     use std::sync::atomic::{
         AtomicUsize,
@@ -1081,33 +1086,13 @@ mod internal {
                 warn!("expansion error: {:?}", err);
             }
 
-            let attributes = item
-                .attrs()
-                .filter(|it| {
-                    if it.syntax().text_range() == m_attr.syntax().text_range()
-                    {
-                        return false;
-                    }
-
-                    let Some(path) = it.meta().and_then(|meta| meta.path())
-                    else {
-                        return true;
-                    };
-
-                    let Some(PathResolution::Def(ModuleDef::Macro(def))) =
-                        editor.sema.resolve_path(&path)
-                    else {
-                        return false;
-                    };
-
-                    !editor.selects(&path.to_string(), Some(def))
-                })
-                .collect::<Vec<_>>();
+            let withheld =
+                withheld_attributes(editor.sema.db, krate, &item, &m_attr);
 
             candidates.push((
                 output_item.syntax().text_range(),
                 expansion.value.value,
-                attributes,
+                withheld,
                 editor.next_level(depth)?,
             ));
         }
@@ -1125,17 +1110,16 @@ mod internal {
         trace!("candidates: {:?}", candidates);
 
         let mut edits = Vec::new();
-        for (range, expansion, attributes, expansion_depth) in candidates {
+        for (range, expansion, withheld, expansion_depth) in candidates {
             if !edits.iter().any(|it: &Edit| covers(it.range, range)) {
-                let preserved = missing_attributes(&attributes, &expansion);
                 let mut replacement = editor.expand_selected_node(
                     krate,
                     &expansion,
                     expansion_depth,
                 )?;
-                if !preserved.is_empty() {
+                if !withheld.is_empty() {
                     replacement =
-                        format!("{}\n{}", preserved.join("\n"), replacement);
+                        format!("{}\n{}", withheld.join("\n"), replacement);
                 }
 
                 edits.push(Edit { range, replacement });
@@ -1758,42 +1742,42 @@ mod internal {
         }
     }
 
-    fn missing_attributes(
-        attributes: &[ast::Attr],
-        expansion: &SyntaxNode,
+    /// The attributes of `item` that its attribute macro `invoked` does not get
+    /// to see, so that they are missing from the expansion without the macro
+    /// having removed them: conditions, and derives before the macro.
+    fn withheld_attributes(
+        db: &RootDatabase,
+        krate: &Crate,
+        item: &ast::Item,
+        invoked: &ast::Attr,
     ) -> Vec<String> {
-        let output_item = ast::Item::cast(expansion.clone())
-            .or_else(|| expansion.descendants().find_map(ast::Item::cast));
-        let mut output_attributes = output_item
-            .into_iter()
-            .flat_map(|item| item.attrs())
-            .map(|attr| attribute_key(&attr))
-            .collect::<Vec<_>>();
-
-        attributes
-            .iter()
-            .filter_map(|attr| {
-                let key = attribute_key(attr);
-                if let Some(index) =
-                    output_attributes.iter().position(|output| *output == key)
-                {
-                    output_attributes.remove(index);
-                    None
-                }
-                else {
-                    Some(attr.syntax().text().to_string())
-                }
-            })
-            .collect()
-    }
-
-    fn attribute_key(attr: &ast::Attr) -> String {
-        attr.syntax()
-            .descendants_with_tokens()
-            .filter_map(NodeOrToken::into_token)
-            .filter(|token| !token.kind().is_trivia())
-            .map(|token| token.text().to_string())
-            .collect()
+        let mut withheld = Vec::new();
+        for attr in item.attrs() {
+            let is_before = attr.syntax().text_range().start()
+                < invoked.syntax().text_range().start();
+            let mut is_active = false;
+            expand_cfg_attr::<Infallible>(
+                std::iter::once(attr.clone()),
+                || krate.cfg(db),
+                |meta, _| {
+                    is_active = true;
+                    let is_derive = || {
+                        meta.path().is_some_and(|it| it.to_string() == "derive")
+                    };
+                    if matches!(meta, ast::Meta::CfgMeta(_))
+                        || is_before && is_derive()
+                    {
+                        withheld.push(format!("#[{meta}]"));
+                    }
+                    return ControlFlow::Continue(());
+                },
+            );
+            // A `cfg_attr` whose condition is false.
+            if !is_active {
+                withheld.push(attr.to_string());
+            }
+        }
+        return withheld;
     }
 
     /// Paths listed by a `derive` attribute, e.g. `["Debug", "serde::Serialize"]`.
