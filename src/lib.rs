@@ -1,15 +1,16 @@
 #![allow(clippy::needless_return)]
 
 pub use failure::ExpandemError;
+pub use internal::Expansion;
 
 #[cfg(unix)]
 mod daemon;
+mod format;
+mod glob;
 mod prettify;
 #[cfg(test)]
 mod tests;
 mod workspace;
-
-const DEFAULT_MAX_EXPANSION_DEPTH: usize = 128;
 
 /// What the command line asks for.
 #[derive(Debug)]
@@ -22,75 +23,120 @@ pub enum Action {
 
     /// Become the daemon listening on a socket, see [`serve_daemon`].
     ServeDaemon(std::path::PathBuf),
+
+    /// Print this completion script.
+    Autocomplete(String),
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// A source file, and where its result goes.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct Source {
+    pub path: std::path::PathBuf,
+
+    /// The file to write; stdout if there is none.
+    pub destination: Option<std::path::PathBuf>,
+}
+
+// The documentation of the fields is also the help of the command line.
+#[derive(Debug, Clone, clap::Args, serde::Serialize, serde::Deserialize)]
 pub struct Options {
-    /// Source files to transform. Files sharing a Cargo workspace share one
-    /// analysis of it.
-    pub sources: Vec<std::path::PathBuf>,
+    /// Files to transform. Those sharing a Cargo workspace share one analysis
+    /// of it.
+    #[arg(skip)]
+    pub sources: Vec<Source>,
 
-    /// Directory receiving each result, at the source's path relative to the
-    /// current directory. Ignored with [`Self::in_place`].
-    pub out_dir: Option<std::path::PathBuf>,
-
-    /// Overwrite each source file with its result.
-    pub in_place: bool,
-
-    /// Path to rust-analyzer's proc-macro server
+    /// Path to rust-analyzer's proc-macro server.
+    #[arg(long, value_name = "PATH")]
     pub proc_macro_srv: Option<std::path::PathBuf>,
 
     /// Paths of macros to include or exclude. An empty set selects every macro.
     /// A trailing `::*` matches macros directly on a path; trailing `::**`
-    /// also matches macros on nested paths.
+    /// also matches macros on nested paths. A path starting with `crate` or the
+    /// name of a dependency also matches macros the source uses by another
+    /// path, such as an import.
+    #[arg(skip)]
     pub macros: std::collections::BTreeSet<String>,
 
-    /// Expand macros defined by the `std` crate. Disabled by default.
+    /// Expand macros defined by the `std` crate.
+    #[arg(long)]
     pub include_std: bool,
 
-    /// Expand macros defined by the `core` crate. Disabled by default.
+    /// Expand macros defined by the `core` crate.
+    #[arg(long)]
     pub include_core: bool,
 
-    /// Treat [`Self::macro_paths`] as an exclusion list rather than an inclusion list.
-    /// Does not affect std and core flags.
+    /// Treat the macro paths as exclusions rather than inclusions. Does not
+    /// affect macros of `std` and `core`.
+    #[arg(short, long)]
     pub negate: bool,
 
-    /// Run Cargo to collect build-script outputs and proc-macro dylibs.
+    /// Skip running build.rs scripts and proc macros.
+    #[arg(long)]
     pub skip_build_scripts: bool,
 
-    /// Skip starting a proc-macro server and loading procedural macros.
+    /// Do not start the proc-macro server or expand proc macros.
+    #[arg(long)]
     pub skip_proc_macros: bool,
 
-    /// Simplify constant branches, redundant return blocks and parentheses,
-    /// and path prefixes.
+    /// Simplify branches, return blocks, parentheses, and paths. Then drop
+    /// trailing blanks and run rustfmt with the configuration of the source.
+    /// If that needs a nightly rustfmt, use the one of rustup's `nightly`.
+    #[arg(short = 'x', long)]
     pub fix: bool,
 
-    /// Maximum nesting depth of selected macro expansions.
+    /// Maximum nesting depth of selected macro expansions; 0 means no limit.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value = "128",
+        value_parser = args::max_depth,
+    )]
     pub max_depth: usize,
 
-    /// Keep the analysis in a background process and reuse it in later runs.
-    /// Starts the current executable with arguments that [`parse_options`]
-    /// turns into [`Action::ServeDaemon`].
+    /// Keep the analysis in a background process, to make later runs faster.
+    /// Every run still rereads all inputs. The daemon runs until
+    /// `--stop-daemon`, unless limited by the environment variables below.
+    #[arg(short, long)]
     pub daemon: bool,
+
+    /// Print to stderr how long each source and the whole run took. Sources are
+    /// expanded in parallel, and loading their workspace counts only towards
+    /// the whole run.
+    #[arg(short, long, overrides_with = "_no_timed")]
+    pub timed: bool,
 }
 
 /// Expands every source of `options`, handing the results to `sink` as soon
 /// as those of a workspace are ready.
+///
+/// Returns those of [`Options::macros`] that matched no macro in any source, or
+/// nothing if a source failed, as what they match there is not known.
 pub fn expand(
     options: &Options,
-    sink: impl FnMut(&std::path::Path, Result<String, ExpandemError>),
-) {
-    internal::expand(options, sink);
+    sink: impl FnMut(&Source, Result<Expansion, ExpandemError>),
+) -> Vec<&str> {
+    return internal::expand(options, sink);
 }
 
-/// Writes the `output` of `source` where `options` direct it: over the source
-/// with [`Options::in_place`], below [`Options::out_dir`], else to stdout.
-pub fn write_output(
-    options: &Options,
-    source: &std::path::Path,
-    output: &str,
-) -> Result<(), ExpandemError> {
-    return output::write(options, source, output);
+impl Source {
+    /// Writes `output` to the destination.
+    pub fn write(
+        &self,
+        output: &str,
+    ) -> Result<(), ExpandemError> {
+        let Some(destination) = &self.destination
+        else {
+            print!("{output}");
+            return Ok(());
+        };
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(ExpandemError::wrap)?;
+        }
+        return std::fs::write(destination, output)
+            .map_err(ExpandemError::wrap);
+    }
 }
 
 /// Stops every daemon started with [`Options::daemon`].
@@ -103,11 +149,12 @@ pub fn serve_daemon(socket: &std::path::Path) -> Result<(), ExpandemError> {
     return daemon::serve(socket);
 }
 
+/// Parses the arguments of a process, the first of which is its name. The error
+/// may be a request for help; [`clap::Error::exit`] handles both.
 pub fn parse_options(
-    bin_name: Option<&str>,
-    args: impl Iterator<Item = String>,
-) -> Result<Action, (String, i32)> {
-    return args::parse(bin_name, args);
+    args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>
+) -> Result<Action, clap::Error> {
+    return args::parse(args);
 }
 
 #[cfg(not(unix))]
@@ -115,13 +162,14 @@ mod daemon {
     use super::{
         ExpandemError,
         Options,
+        internal::Expansion,
     };
     use std::path::{
         Path,
         PathBuf,
     };
 
-    pub(crate) const SERVE_FLAG: &str = "--serve-daemon";
+    pub(crate) const SERVE_FLAG: &str = "serve-daemon";
 
     const UNSUPPORTED: &str = "the daemon requires a Unix system";
 
@@ -136,7 +184,7 @@ mod daemon {
     pub(crate) fn request(
         _: Vec<PathBuf>,
         _: &Options,
-    ) -> Result<Vec<(usize, Result<String, String>)>, ExpandemError> {
+    ) -> Result<Vec<(usize, Result<Expansion, String>)>, ExpandemError> {
         return ExpandemError::fail(UNSUPPORTED);
     }
 
@@ -162,10 +210,12 @@ mod internal {
         warn,
     };
     use ra_ap_hir::{
+        CfgExpr,
         Crate,
         Macro,
         ModuleDef,
         PathResolution,
+        ScopeDef,
     };
     use ra_ap_ide::{
         Edition,
@@ -174,7 +224,6 @@ mod internal {
         TextEdit,
         TextRange,
     };
-    use ra_ap_ide_db::FxHashSet;
     use ra_ap_ide_db::base_db::{
         CrateOrigin,
         LangCrateOrigin,
@@ -183,6 +232,11 @@ mod internal {
     };
     use ra_ap_ide_db::prime_caches::parallel_prime_caches;
     use ra_ap_ide_db::syntax_helpers::LexedStr;
+    use ra_ap_ide_db::{
+        FxHashMap,
+        FxHashSet,
+        line_index,
+    };
     use ra_ap_syntax::{
         AstNode,
         NodeOrToken,
@@ -199,16 +253,24 @@ mod internal {
     use ra_ap_vfs::{
         AbsPathBuf,
         FileId,
+        Vfs,
         VfsPath,
     };
-    use std::collections::VecDeque;
+    use std::cell::RefCell;
+    use std::collections::{
+        BTreeSet,
+        VecDeque,
+    };
     use std::fs;
     use std::ops::Range;
     use std::panic::resume_unwind;
-    use std::path::Path;
     use std::sync::atomic::{
         AtomicUsize,
         Ordering,
+    };
+    use std::time::{
+        Duration,
+        Instant,
     };
 
     fn substr(it: impl Display) -> String {
@@ -223,17 +285,48 @@ mod internal {
         };
     }
 
+    /// The result of a source file.
+    #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+    pub struct Expansion {
+        pub output: String,
+
+        /// Time spent on this source alone, which excludes loading its
+        /// workspace. Those of sources expanded in parallel overlap.
+        pub elapsed: Duration,
+
+        /// Why `--fix` could not format the output as configured.
+        pub warning: Option<String>,
+
+        /// Those of [`Options::macros`] that matched a macro.
+        pub(crate) matched: BTreeSet<String>,
+    }
+
     pub(crate) fn expand(
         options: &Options,
-        mut sink: impl FnMut(&Path, Result<String, ExpandemError>),
-    ) {
+        mut sink: impl FnMut(&Source, Result<Expansion, ExpandemError>),
+    ) -> Vec<&str> {
+        let mut unmatched = options
+            .macros
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let mut sink =
+            |source: &Source, result: Result<Expansion, ExpandemError>| {
+                match &result {
+                    Ok(it) => {
+                        unmatched.retain(|name| !it.matched.contains(*name))
+                    }
+                    Err(_) => unmatched.clear(),
+                }
+                sink(source, result);
+            };
+
         let mut pending = VecDeque::with_capacity(options.sources.len());
         for source in &options.sources {
-            match fs::canonicalize(source) {
-                Ok(path) => pending.push_back((
-                    source.as_path(),
-                    AbsPathBuf::assert_utf8(path),
-                )),
+            match fs::canonicalize(&source.path) {
+                Ok(path) => {
+                    pending.push_back((source, AbsPathBuf::assert_utf8(path)))
+                }
                 Err(err) => sink(source, Err(ExpandemError::wrap(err))),
             }
         }
@@ -271,6 +364,8 @@ mod internal {
                 &mut sink,
             );
         }
+
+        return unmatched;
     }
 
     /// Expands the first of the `pending` sources and every other one its
@@ -279,7 +374,7 @@ mod internal {
         workspace: &mut Workspace,
         pending: &mut VecDeque<(S, AbsPathBuf)>,
         options: &Options,
-        sink: &mut impl FnMut(S, Result<String, ExpandemError>),
+        sink: &mut impl FnMut(S, Result<Expansion, ExpandemError>),
     ) {
         let paths =
             pending.iter().map(|(_, it)| it.clone()).collect::<Vec<_>>();
@@ -329,18 +424,19 @@ mod internal {
         db: &RootDatabase,
         file_id: FileId,
         options: &Options,
-    ) -> Result<String, ExpandemError> {
-        trace!("creating editor");
-        let editor = Editor {
-            sema: Semantics::new(db),
-            options,
-        };
-
+    ) -> Result<Expansion, ExpandemError> {
         trace!("opening context");
-        let ctx = Context::new(editor, file_id)?;
+        let ctx = Context::new(db, options, file_id)?;
 
         trace!("ekran...");
-        return ctx.ekran();
+        let output = ctx.ekran()?;
+        let matched = ctx.editor.matched.into_inner();
+        return Ok(Expansion {
+            output,
+            elapsed: Duration::ZERO,
+            warning: None,
+            matched: matched.into_iter().map(str::to_owned).collect(),
+        });
     }
 
     struct Context<'db> {
@@ -351,15 +447,22 @@ mod internal {
 
     impl<'db> Context<'db> {
         fn new(
-            editor: Editor<'db>,
+            db: &'db RootDatabase,
+            options: &'db Options,
             file_id: FileId,
         ) -> Result<Self, ExpandemError> {
-            let krate = editor.sema.first_crate(file_id).ok_or_else(|| {
+            let sema = Semantics::new(db);
+            let krate = sema.first_crate(file_id).ok_or_else(|| {
                 ExpandemError::of_str("the source file belongs to no crate")
             })?;
 
             return Ok(Context {
-                editor,
+                editor: Editor {
+                    sema,
+                    options,
+                    macros: resolve_selectors(db, krate, &options.macros),
+                    matched: RefCell::default(),
+                },
                 file_id,
                 krate,
             });
@@ -648,7 +751,7 @@ mod internal {
     /// of its file. Leaves the files in `db` unchanged.
     pub(super) fn simplify_path_prefixes(
         db: &mut RootDatabase,
-        files: &mut [(FileId, String)],
+        files: &mut [(FileId, Expansion)],
     ) {
         for group in independent_groups(db, files) {
             let originals = group
@@ -656,16 +759,20 @@ mod internal {
                 .map(|&it| db.file_text(files[it].0).text(db).clone())
                 .collect::<Vec<_>>();
             for &it in &group {
-                db.set_file_text(files[it].0, &files[it].1);
+                db.set_file_text(files[it].0, &files[it].1.output);
             }
             let edits = parallel_map(db, &group, |db, &it| {
-                path_prefix_edits(db, files[it].0, &files[it].1)
+                let started = Instant::now();
+                let edits =
+                    path_prefix_edits(db, files[it].0, &files[it].1.output);
+                return (edits, started.elapsed());
             });
-            for ((it, edits), original) in
+            for ((it, (edits, elapsed)), original) in
                 group.into_iter().zip(edits).zip(originals)
             {
                 db.set_file_text(files[it].0, &original);
-                edits.apply(&mut files[it].1);
+                edits.apply(&mut files[it].1.output);
+                files[it].1.elapsed += elapsed;
             }
         }
     }
@@ -675,7 +782,7 @@ mod internal {
     /// of one does not affect the analysis of the others.
     fn independent_groups(
         db: &RootDatabase,
-        files: &[(FileId, String)],
+        files: &[(FileId, Expansion)],
     ) -> Vec<Vec<usize>> {
         #[derive(Default)]
         struct Group {
@@ -957,7 +1064,7 @@ mod internal {
                 None => continue,
             };
 
-            if !editor.selects(&m_path.to_string(), editor.origin(m_def)) {
+            if !editor.selects(&m_path.to_string(), Some(m_def)) {
                 trace!("not selected: {}", m_path);
                 continue;
             }
@@ -993,7 +1100,7 @@ mod internal {
                         return false;
                     };
 
-                    !editor.selects(&path.to_string(), editor.origin(def))
+                    !editor.selects(&path.to_string(), Some(def))
                 })
                 .collect::<Vec<_>>();
 
@@ -1044,7 +1151,7 @@ mod internal {
             &mut self,
             files: &[(S, FileId)],
             options: &Options,
-            sink: &mut impl FnMut(S, Result<String, ExpandemError>),
+            sink: &mut impl FnMut(S, Result<Expansion, ExpandemError>),
         ) {
             prime_dependencies(
                 &self.db,
@@ -1053,31 +1160,72 @@ mod internal {
 
             // `--fix` edits the database; expand every file before that so
             // none of them invalidates the analysis the others need.
-            let outputs = parallel_map(&self.db, files, |db, &(_, file_id)| {
-                let output = expand_file(db, file_id, options)?;
-                return Ok(if options.fix {
-                    simplify_syntax(output)
-                }
-                else {
-                    output
+            let expansions =
+                parallel_map(&self.db, files, |db, &(_, file_id)| {
+                    let started = Instant::now();
+                    let mut expansion = expand_file(db, file_id, options)?;
+                    if options.fix {
+                        expansion.output = simplify_syntax(expansion.output);
+                    }
+                    expansion.elapsed = started.elapsed();
+                    return Ok(expansion);
                 });
-            });
 
             let mut expanded = Vec::with_capacity(files.len());
-            for (&(source, file_id), output) in files.iter().zip(outputs) {
-                match output {
+            for (&(source, file_id), expansion) in files.iter().zip(expansions)
+            {
+                match expansion {
                     Ok(it) => expanded.push((source, (file_id, it))),
                     Err(err) => sink(source, Err(err)),
                 }
             }
-            let (sources, mut outputs): (Vec<_>, Vec<_>) =
+            let (sources, mut expansions): (Vec<_>, Vec<_>) =
                 expanded.into_iter().unzip();
             if options.fix {
-                simplify_path_prefixes(&mut self.db, &mut outputs);
+                let sema = Semantics::new(&self.db);
+                let editions = expansions
+                    .iter()
+                    .map(|&(file_id, _)| {
+                        sema.first_crate(file_id)
+                            .map_or(Edition::CURRENT, |it| it.edition(&self.db))
+                    })
+                    .collect::<Vec<_>>();
+                simplify_path_prefixes(&mut self.db, &mut expansions);
+                format_outputs(&self.db, &self.vfs, &mut expansions, &editions);
             }
-            for (source, (_, output)) in sources.into_iter().zip(outputs) {
-                sink(source, Ok(output));
+            for (source, (_, expansion)) in sources.into_iter().zip(expansions)
+            {
+                sink(source, Ok(expansion));
             }
+        }
+    }
+
+    /// Formats the outputs of `files`, given the edition of each.
+    fn format_outputs(
+        db: &RootDatabase,
+        vfs: &Vfs,
+        files: &mut [(FileId, Expansion)],
+        editions: &[Edition],
+    ) {
+        let items = files.iter().zip(editions).collect::<Vec<_>>();
+        let results =
+            parallel_map(db, &items, |_, ((file_id, it), edition)| {
+                let started = Instant::now();
+                let dir = vfs
+                    .file_path(*file_id)
+                    .as_path()
+                    .and_then(|it| it.parent())
+                    .expect("sources are files on the disk");
+                let (output, warning) =
+                    format::format(&it.output, dir.as_ref(), **edition);
+                return (output, warning, started.elapsed());
+            });
+        for ((_, it), (output, warning, elapsed)) in
+            files.iter_mut().zip(results)
+        {
+            it.output = output;
+            it.warning = warning;
+            it.elapsed += elapsed;
         }
     }
 
@@ -1103,6 +1251,10 @@ mod internal {
     struct Editor<'a> {
         sema: Semantics<'a, RootDatabase>,
         options: &'a Options,
+        /// What the paths in [`Options::macros`] resolve to, with those paths.
+        macros: FxHashMap<Macro, Vec<&'a str>>,
+        /// Those of [`Options::macros`] that matched a macro so far.
+        matched: RefCell<BTreeSet<&'a str>>,
     }
 
     //noinspection DuplicatedCode
@@ -1191,12 +1343,9 @@ mod internal {
             for item in root.descendants().filter_map(ast::Item::cast) {
                 let item_range = item.syntax().text_range();
 
-                if attribute_ranges
+                let is_expanded = attribute_ranges
                     .iter()
-                    .any(|range| covers(*range, item_range))
-                {
-                    continue;
-                }
+                    .any(|range| covers(*range, item_range));
 
                 let mut generated = Vec::new();
 
@@ -1223,25 +1372,21 @@ mod internal {
                         .iter()
                         .enumerate()
                         .filter(|(index, entry)| {
-                            let origin = resolved
-                                .get(*index)
-                                .copied()
-                                .flatten()
-                                .map_or(MacroOrigin::Other, |it| {
-                                    self.origin(it)
-                                });
-                            self.selects(entry, origin)
+                            let def = resolved.get(*index).copied().flatten();
+                            self.selects(entry, def)
                         })
                         .map(|(index, _)| index)
                         .collect::<Vec<_>>();
-                    if selected.is_empty() {
+                    if is_expanded || selected.is_empty() {
                         continue;
                     }
 
-                    let expansions =
-                        self.sema.expand_derive_macro(&meta).ok_or_else(
-                            || ExpandemError::of_str("could not expand macro"),
-                        )?;
+                    let expansions = self
+                        .sema
+                        .expand_derive_macro(&meta)
+                        .ok_or_else(|| {
+                            self.not_expanded(krate, &meta, meta.syntax(), None)
+                        })?;
                     if expansions.len() != entries.len() {
                         return ExpandemError::fail(
                             "could not match derive macros to their expansions",
@@ -1346,41 +1491,92 @@ mod internal {
                     continue;
                 }
 
+                let expansion = self
+                    .sema
+                    .expand_macro_call(&semantic_call)
+                    .ok_or_else(|| {
+                        // Selected calls have a path.
+                        let path = semantic_call.path().unwrap();
+                        self.not_expanded(
+                            krate,
+                            format_args!("{path}!"),
+                            path.syntax(),
+                            Some(&path),
+                        )
+                    })?;
                 edits.push(Edit {
                     range: output_call.syntax().text_range(),
                     replacement: self.expand_selected_node(
                         krate,
-                        &self
-                            .sema
-                            .expand_macro_call(&semantic_call)
-                            .ok_or_else(|| {
-                                ExpandemError::of_str(
-                                    "could not expand macro call",
-                                )
-                            })?
-                            .value,
+                        &expansion.value,
                         self.next_level(depth)?,
                     )?,
                 });
             }
         }
 
+        /// The error for a macro that rust-analyzer recorded no expansion of.
+        /// `node` is where it is used, possibly in the expansion of another
+        /// macro. `path` is that of a function-like macro.
+        fn not_expanded(
+            &self,
+            krate: &Crate,
+            name: impl Display,
+            node: &SyntaxNode,
+            path: Option<&ast::Path>,
+        ) -> ExpandemError {
+            let db = self.sema.db;
+            let position = self.sema.original_range(node);
+            let line = line_index(db, position.file_id.file_id(db))
+                .line_col(position.range.start())
+                .line
+                + 1;
+
+            let disabled_by = node
+                .ancestors()
+                .flat_map(|it| it.children())
+                .filter_map(ast::Attr::cast)
+                .find(|attr| {
+                    let Some(ast::Meta::CfgMeta(meta)) = attr.meta()
+                    else {
+                        return false;
+                    };
+                    meta.cfg_predicate().is_some_and(|it| {
+                        let condition = CfgExpr::parse_from_ast(it);
+                        krate.cfg(db).check(&condition) == Some(false)
+                    })
+                });
+            // `resolve_macro_call` finds nothing without an expansion.
+            let is_missing = path.is_some_and(|it| {
+                self.sema
+                    .resolve_path_per_ns(it)
+                    .is_none_or(|it| it.macro_ns.is_none())
+            });
+            let reason = if let Some(attr) = disabled_by {
+                format!("the code is disabled by `{attr}`")
+            }
+            else if is_missing {
+                "no such macro in scope".to_owned()
+            }
+            else {
+                "rust-analyzer did not analyze this use of it".to_owned()
+            };
+
+            return ExpandemError::of_string(format!(
+                "could not expand `{name}` on line {line}: {reason}",
+            ));
+        }
+
         fn is_selected_call(
             &self,
             call: &MacroCall,
         ) -> bool {
-            return call
-                .path()
-                .map(|it| it.to_string())
-                .map(|it| {
-                    let origin = self
-                        .sema
-                        .resolve_macro_call(call)
-                        .map(|mac| self.origin(mac))
-                        .unwrap_or(MacroOrigin::Other);
-                    self.selects(it.as_str(), origin)
-                })
-                .unwrap_or(false);
+            return call.path().is_some_and(|path| {
+                self.selects(
+                    &path.to_string(),
+                    self.sema.resolve_macro_call(call),
+                )
+            });
         }
 
         fn origin(
@@ -1398,30 +1594,124 @@ mod internal {
             };
         }
 
+        /// Whether to expand a macro the source refers to by `path`, and which
+        /// resolves to `def`. Records the selectors that match it.
         fn selects(
             &self,
             path: &str,
-            origin: MacroOrigin,
+            def: Option<Macro>,
         ) -> bool {
+            let resolved = def.and_then(|it| self.macros.get(&it));
+            let written = self
+                .options
+                .macros
+                .iter()
+                .filter(|selector| macro_path_matches(selector, path));
+            let mut selected = self.options.macros.is_empty();
+            for selector in resolved
+                .into_iter()
+                .flatten()
+                .copied()
+                .chain(written.map(String::as_str))
+            {
+                self.matched.borrow_mut().insert(selector);
+                selected = true;
+            }
+
+            let origin = def.map_or(MacroOrigin::Other, |it| self.origin(it));
             return match origin {
                 MacroOrigin::Std => self.options.include_std,
                 MacroOrigin::Core => self.options.include_core,
-                _ => {
-                    let mut cond = self.options.macros.is_empty()
-                        || self.options.macros.contains(path)
-                        || self
-                            .options
-                            .macros
-                            .iter()
-                            .filter(|selector| selector.ends_with('*'))
-                            .any(|selector| macro_path_matches(selector, path));
-                    if self.options.negate {
-                        cond = !cond;
-                    }
-                    cond
-                }
+                MacroOrigin::Other => selected != self.options.negate,
             };
         }
+    }
+
+    /// Finds the macros that `selectors` name, so that they are selected by
+    /// whichever path the source uses. Paths are resolved from the root of
+    /// `krate`; those that start with neither `crate` nor a dependency are
+    /// skipped, and match only as written.
+    fn resolve_selectors<'a>(
+        db: &RootDatabase,
+        krate: Crate,
+        selectors: &'a BTreeSet<String>,
+    ) -> FxHashMap<Macro, Vec<&'a str>> {
+        let root = krate.root_module(db);
+        let dependencies = krate.dependencies(db);
+        let mut macros = FxHashMap::<_, Vec<&str>>::default();
+
+        for selector in selectors {
+            let path = selector.strip_prefix("::").unwrap_or(selector);
+            let segments = path.split("::").collect::<Vec<_>>();
+            let [first, parents @ .., last] = segments.as_slice()
+            else {
+                continue;
+            };
+
+            let is_local = *first == "crate";
+            let start = if is_local {
+                root
+            }
+            else if let Some(it) =
+                dependencies.iter().find(|it| it.name.as_str() == *first)
+            {
+                it.krate.root_module(db)
+            }
+            else {
+                continue;
+            };
+
+            // Private items of a dependency are not on its path.
+            let visible_from = (!is_local).then_some(root);
+            let parent = parents.iter().try_fold(start, |module, name| {
+                module.scope(db, visible_from).into_iter().find_map(
+                    |(it, def)| match def {
+                        ScopeDef::ModuleDef(ModuleDef::Module(module))
+                            if it.as_str() == *name =>
+                        {
+                            Some(module)
+                        }
+                        _ => None,
+                    },
+                )
+            });
+            let Some(parent) = parent
+            else {
+                continue;
+            };
+
+            let is_wildcard = matches!(*last, "*" | "**");
+            let mut seen = FxHashSet::from_iter([parent]);
+            let mut pending = vec![parent];
+            while let Some(module) = pending.pop() {
+                for (name, def) in module.scope(db, visible_from) {
+                    match def {
+                        // `crate::*` means the macros of this crate, not the
+                        // ones it imports.
+                        ScopeDef::ModuleDef(ModuleDef::Macro(it))
+                            if name.as_str() == *last
+                                || is_wildcard
+                                    && (!is_local
+                                        || it.module(db).krate(db)
+                                            == krate) =>
+                        {
+                            macros.entry(it).or_default().push(selector);
+                        }
+                        // Do not wander into other crates it re-exports.
+                        ScopeDef::ModuleDef(ModuleDef::Module(it))
+                            if *last == "**"
+                                && it.krate(db) == parent.krate(db)
+                                && seen.insert(it) =>
+                        {
+                            pending.push(it);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        return macros;
     }
 
     pub(super) fn macro_path_matches(
@@ -1558,227 +1848,280 @@ mod internal {
 mod args {
     use super::{
         Action,
-        DEFAULT_MAX_EXPANSION_DEPTH,
         Options,
+        Source,
         daemon,
+        glob,
     };
-    use std::collections::BTreeSet;
-    use std::path::PathBuf;
-
-    const HELP_PREFIX: &str = "\
-expand Rust macros
-
-usage:
-";
-
-    const HELP_SUFFIX: &str = concat!("\
-arguments:
-  <SOURCE>     source file to transform. omit when passing --file; every positional is then a macro.
-  [MACROS]...  macro paths to expand; trailing `*` matches that path and trailing `**` also matches nested paths.
-               do not include `!`. omit to expand all macros.
-
-options:
-  -f, --file <PATH>              source file to transform; repeatable. sources sharing a workspace load it once.
-  -o, --out-dir <DIR>            write each result to DIR/<source path relative to the current directory>.
-  -i, --in-place                 overwrite each source with its result; takes precedence over --out-dir.
-                                 several sources require --out-dir or --in-place.
-      --include-std              expand macros defined by the `std` crate.
-      --include-core             expand macros defined by the `core` crate.
-  -n, --negate                   treat MACROS as exclusions rather than inclusions.
-      --skip-build-scripts       skip running build.rs scripts and proc macros.
-      --skip-proc-macros         do not start the proc-macro server or expand proc macros.
-      --proc-macro-srv <PATH>    path to rust-analyzer's proc-macro server.
-  -x, --fix                      simplify branches, return blocks, parentheses, and paths.
-      --max-depth <N>            maximum expansion depth.
-  -d, --daemon                   keep the analysis in a background process, to make later runs faster.
-                                 every run still rereads all inputs. the daemon runs until --stop-daemon,
-                                 unless limited by the environment variables below.
-      --stop-daemon              stop all background processes.
-  -h, --help                     print help.
-
-environment:
-  EXPANDEM_DAEMON_IDLE_SECS      seconds without requests after which a daemon exits. default 0, never.
-  EXPANDEM_DAEMON_MAX_REQUESTS   requests after which a daemon exits to free memory; the next run starts a new
-                                 one and is slow. default 0, never.
-
-  Version: ", env!("CARGO_PKG_VERSION"));
-
-    fn help_text(bin_name: Option<&str>) -> String {
-        let bin_name = bin_name.unwrap_or("expandem");
-        format!(
-            "{HELP_PREFIX} {bin_name} [OPTIONS] <SOURCE> [MACROS]...\n \
-             {bin_name} [OPTIONS] (--file <SOURCE>)... [MACROS]...\n\n\
-             {HELP_SUFFIX}"
-        )
-    }
-
-    pub(super) fn parse(
-        bin_name: Option<&str>,
-        args: impl Iterator<Item = String>,
-    ) -> Result<Action, (String, i32)> {
-        let mut positionals = Vec::new();
-        let mut this = Options {
-            sources: Vec::new(),
-            out_dir: None,
-            in_place: false,
-            macros: BTreeSet::new(),
-            include_std: false,
-            include_core: false,
-            negate: false,
-            skip_build_scripts: false,
-            skip_proc_macros: false,
-            fix: false,
-            proc_macro_srv: None,
-            max_depth: DEFAULT_MAX_EXPANSION_DEPTH,
-            daemon: false,
-        };
-
-        let mut positional_only = false;
-        let mut args = args.peekable();
-
-        while let Some(arg) = args.next() {
-            if positional_only || !arg.starts_with('-') || arg == "-" {
-                positionals.push(arg);
-                continue;
-            }
-
-            match arg.as_str() {
-                "-h" | "--help" => return Err((help_text(bin_name), 0)),
-                "--" => positional_only = true,
-                "-i" | "--in-place" => this.in_place = true,
-                "-d" | "--daemon" => this.daemon = true,
-                "--stop-daemon" => return Ok(Action::StopDaemons),
-                daemon::SERVE_FLAG => {
-                    let val = args.next().ok_or_else(|| {
-                        (format!("{arg} requires a value"), 2)
-                    })?;
-                    return Ok(Action::ServeDaemon(PathBuf::from(val)));
-                }
-                "-f" | "--file" => {
-                    let val = args.next().ok_or_else(|| {
-                        (format!("{arg} requires a value"), 2)
-                    })?;
-                    this.sources.push(PathBuf::from(val));
-                }
-                "-o" | "--out-dir" => {
-                    let val = args.next().ok_or_else(|| {
-                        (format!("{arg} requires a value"), 2)
-                    })?;
-                    this.out_dir = Some(PathBuf::from(val));
-                }
-                "--include-std" => this.include_std = true,
-                "--include-core" => this.include_core = true,
-                "-n" | "--negate" => this.negate = true,
-                "--skip-build-scripts" => this.skip_build_scripts = true,
-                "--skip-proc-macros" => this.skip_proc_macros = true,
-                "-x" | "--fix" => this.fix = true,
-                "--proc-macro-srv" => {
-                    let val = args.next().ok_or_else(|| {
-                        ("--proc-macro-srv requires a value".to_string(), 2)
-                    })?;
-                    this.proc_macro_srv = Some(PathBuf::from(val));
-                }
-                "--max-depth" => {
-                    let val = args.next().ok_or_else(|| {
-                        ("--max-depth requires a value".to_string(), 2)
-                    })?;
-                    this.max_depth = val
-                        .parse()
-                        .map(|it| match it {
-                            0 => usize::MAX,
-                            _ => it,
-                        })
-                        .map_err(|_| {
-                            (
-                                "--max-depth must be a non-negative integer"
-                                    .to_string(),
-                                2,
-                            )
-                        })?;
-                }
-                _ => return Err((format!("unexpected argument '{arg}'"), 2)),
-            }
-        }
-
-        let mut positionals = positionals.into_iter();
-        if this.sources.is_empty() {
-            let source = positionals.next().ok_or_else(|| {
-                (format!(
-                    "the following required argument was not provided: <SOURCE>\n\n{}",
-                    help_text(bin_name)
-                ), 2)
-            })?;
-            this.sources.push(PathBuf::from(source));
-        }
-        this.macros.extend(positionals);
-
-        if this.daemon {
-            daemon::Limits::from_env().map_err(|it| (it, 2))?;
-        }
-
-        if this.sources.len() > 1 && !this.in_place && this.out_dir.is_none() {
-            return Err((
-                "several sources require --out-dir or --in-place".to_string(),
-                2,
-            ));
-        }
-
-        if let Some(bad) = this.macros.iter().find(|it| it.ends_with('!')) {
-            return Err((
-                format!("macro paths must not end with `!`: {bad}"),
-                2,
-            ));
-        }
-
-        return Ok(Action::Expand(this));
-    }
-}
-
-mod output {
-    use super::{
-        ExpandemError,
-        Options,
+    use clap::error::ErrorKind;
+    use clap::{
+        CommandFactory,
+        Parser,
+        ValueHint,
     };
+    use clap_complete::Shell;
+    use std::collections::HashSet;
+    use std::ffi::OsString;
     use std::fs;
+    use std::num::ParseIntError;
     use std::path::{
         Component,
         Path,
         PathBuf,
     };
 
-    pub(super) fn write(
-        options: &Options,
-        source: &Path,
-        output: &str,
-    ) -> Result<(), ExpandemError> {
-        if options.in_place {
-            return fs::write(source, output).map_err(ExpandemError::wrap);
-        }
-        let Some(dir) = &options.out_dir
-        else {
-            print!("{output}");
-            return Ok(());
-        };
+    const NAME: &str = "expandem";
 
-        let destination =
-            dir.join(relative_to_cwd(source).map_err(ExpandemError::wrap)?);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(ExpandemError::wrap)?;
+    const USAGE: &str = "expandem [OPTIONS] <SOURCE> [MACROS]...
+       expandem [OPTIONS] <--file <PATH>|--glob <GLOB>>... [MACROS]...";
+
+    const ENVIRONMENT: &str = "\
+Environment:
+  EXPANDEM_DAEMON_IDLE_SECS     Seconds without requests after which a daemon
+                                exits. Default 0, never
+  EXPANDEM_DAEMON_MAX_REQUESTS  Requests after which a daemon exits to free
+                                memory; the next run starts a new one and is
+                                slow. Default 0, never";
+
+    #[derive(Parser)]
+    #[command(
+        name = NAME,
+        version,
+        about = "Expand Rust macros",
+        override_usage = USAGE,
+        after_help = ENVIRONMENT,
+        args_override_self = true,
+    )]
+    struct Cli {
+        /// Source file to transform. Omit when passing `--file` or `--glob`;
+        /// every positional is then a macro.
+        #[arg(
+            required_unless_present_any = ["file", "glob"],
+            value_hint = ValueHint::FilePath,
+        )]
+        source: Option<String>,
+
+        /// Macro paths to expand, without `!`; omit to expand all macros. A
+        /// trailing `*` matches that path and a trailing `**` also matches
+        /// nested paths. Paths starting with `crate` or a dependency also match
+        /// macros used through an import.
+        macros: Vec<String>,
+
+        /// Source file to transform; repeatable. Sources sharing a Cargo
+        /// workspace load it once.
+        #[arg(short, long, value_name = "PATH")]
+        file: Vec<PathBuf>,
+
+        /// Like `--file` for every file the glob matches; quote it. `*` and `?`
+        /// match within a name, and `**` also matches nested directories. Each
+        /// result is written next to its source, or below `--out-dir`, with
+        /// SUFFIX inserted before the extension. Without SUFFIX, results
+        /// overwrite their sources unless `--out-dir` is given.
+        #[arg(
+            short,
+            long,
+            value_name = "GLOB[:[SUFFIX]]",
+            value_parser = parse_glob,
+            value_hint = ValueHint::FilePath,
+        )]
+        glob: Vec<Glob>,
+
+        /// Directory receiving each result, at the source's path relative to
+        /// the current directory.
+        #[arg(short, long, value_name = "DIR")]
+        out_dir: Option<PathBuf>,
+
+        /// Write each result to the directory of its source; takes precedence
+        /// over `--out-dir`. Several `--file` require one of the two.
+        #[arg(short, long)]
+        in_place: bool,
+
+        #[command(flatten)]
+        options: Options,
+
+        /// Undo an earlier `--timed`.
+        #[arg(long = "no-timed", overrides_with = "timed")]
+        _no_timed: bool,
+
+        /// Stop all background processes.
+        #[arg(long, exclusive = true)]
+        stop_daemon: bool,
+
+        /// Print a completion script for the shell.
+        #[arg(long, value_name = "SHELL", exclusive = true)]
+        autocomplete: Option<Shell>,
+
+        #[arg(long = daemon::SERVE_FLAG, exclusive = true, hide = true)]
+        serve_daemon: Option<PathBuf>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Glob {
+        pattern: String,
+        suffix: String,
+    }
+
+    /// The last `:` starts the suffix, so a trailing one allows others in the
+    /// pattern.
+    fn parse_glob(it: &str) -> Result<Glob, String> {
+        let (pattern, suffix) = it.rsplit_once(':').unwrap_or((it, ""));
+        if suffix.contains(std::path::is_separator) {
+            return Err(format!("the suffix `{suffix}` contains a separator"));
         }
-        return fs::write(destination, output).map_err(ExpandemError::wrap);
+        return Ok(Glob {
+            pattern: pattern.to_owned(),
+            suffix: suffix.to_owned(),
+        });
+    }
+
+    pub(super) fn max_depth(it: &str) -> Result<usize, ParseIntError> {
+        return it.parse().map(|it| if it == 0 { usize::MAX } else { it });
+    }
+
+    pub(super) fn parse(
+        args: impl IntoIterator<Item = impl Into<OsString> + Clone>
+    ) -> Result<Action, clap::Error> {
+        let cli = Cli::try_parse_from(args)?;
+        if cli.stop_daemon {
+            return Ok(Action::StopDaemons);
+        }
+        if let Some(socket) = cli.serve_daemon {
+            return Ok(Action::ServeDaemon(socket));
+        }
+        if let Some(shell) = cli.autocomplete {
+            let mut script = Vec::new();
+            let mut command = Cli::command();
+            clap_complete::generate(shell, &mut command, NAME, &mut script);
+            return Ok(Action::Autocomplete(
+                String::from_utf8_lossy(&script).into_owned(),
+            ));
+        }
+
+        let mut options = cli.options;
+        let mut files = cli.file;
+        options.macros.extend(cli.macros);
+        if let Some(it) = cli.source {
+            if files.is_empty() && cli.glob.is_empty() {
+                files.push(PathBuf::from(it));
+            }
+            else {
+                options.macros.insert(it);
+            }
+        }
+
+        if options.daemon {
+            daemon::Limits::from_env()
+                .map_err(|it| error(ErrorKind::ValueValidation, it))?;
+        }
+        let out_dir = cli.out_dir.filter(|_| !cli.in_place);
+        if files.len() > 1 && !cli.in_place && out_dir.is_none() {
+            return Err(error(
+                ErrorKind::MissingRequiredArgument,
+                "several sources require --out-dir or --in-place",
+            ));
+        }
+        if let Some(bad) = options.macros.iter().find(|it| it.ends_with('!')) {
+            return Err(error(
+                ErrorKind::ValueValidation,
+                format!("macro paths must not end with `!`: {bad}"),
+            ));
+        }
+
+        options.sources = files
+            .into_iter()
+            .map(|path| {
+                let destination = match &out_dir {
+                    Some(dir) => Some(dir.join(relative_to_cwd(&path))),
+                    None => cli.in_place.then(|| path.clone()),
+                };
+                Source { path, destination }
+            })
+            .collect();
+        let mut matches = Vec::new();
+        for Glob { pattern, suffix } in &cli.glob {
+            let paths = glob::expand(pattern);
+            if paths.is_empty() {
+                return Err(error(
+                    ErrorKind::ValueValidation,
+                    format!("no file matches the glob `{pattern}`"),
+                ));
+            }
+            matches.extend(paths.into_iter().map(|path| {
+                let destination = match &out_dir {
+                    Some(dir) => dir.join(relative_to_cwd(&path)),
+                    None => path.clone(),
+                };
+                Source {
+                    path,
+                    destination: Some(with_suffix(destination, suffix)),
+                }
+            }));
+        }
+
+        // A glob may match the results of an earlier run. Expanding them again
+        // would add results of results on every run.
+        let results = options
+            .sources
+            .iter()
+            .chain(&matches)
+            .filter_map(|it| {
+                let result = fs::canonicalize(it.destination.as_ref()?).ok()?;
+                (fs::canonicalize(&it.path).ok()? != result).then_some(result)
+            })
+            .collect::<HashSet<_>>();
+        matches.retain(|it| {
+            fs::canonicalize(&it.path).is_ok_and(|it| !results.contains(&it))
+        });
+        options.sources.extend(matches);
+        let mut seen = HashSet::new();
+        options.sources.retain(|it| seen.insert(it.clone()));
+
+        return Ok(Action::Expand(options));
+    }
+
+    /// Inserts `suffix` before the extension.
+    fn with_suffix(
+        path: PathBuf,
+        suffix: &str,
+    ) -> PathBuf {
+        let mut name = path.file_stem().unwrap_or_default().to_owned();
+        name.push(suffix);
+        if let Some(extension) = path.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        return path.with_file_name(name);
     }
 
     /// Sources outside the current directory keep their full path, so no
     /// destination escapes the output directory.
-    fn relative_to_cwd(source: &Path) -> std::io::Result<PathBuf> {
-        let source = fs::canonicalize(source)?;
-        let cwd = fs::canonicalize(std::env::current_dir()?)?;
-        return Ok(source
+    fn relative_to_cwd(source: &Path) -> PathBuf {
+        let is_below_cwd = source
+            .components()
+            .all(|it| matches!(it, Component::Normal(_) | Component::CurDir));
+        // Expanding a source that cannot be resolved fails, wherever it goes.
+        let source = if is_below_cwd {
+            source.to_owned()
+        }
+        else {
+            fs::canonicalize(source).unwrap_or_else(|_| source.to_owned())
+        };
+        let cwd = std::env::current_dir()
+            .and_then(fs::canonicalize)
+            .unwrap_or_default();
+        return source
             .strip_prefix(&cwd)
             .unwrap_or(&source)
             .components()
             .filter(|it| matches!(it, Component::Normal(_)))
-            .collect());
+            .collect();
+    }
+
+    fn error(
+        kind: ErrorKind,
+        message: impl std::fmt::Display,
+    ) -> clap::Error {
+        return Cli::command().error(kind, message);
     }
 }
 

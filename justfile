@@ -14,10 +14,10 @@ fmt:
   cargo fmt
 
 test:
-  cargo test --offline --frozen
+  cargo test
 
 clippy: fmt
-  cargo clippy --offline --frozen
+  cargo clippy
 
 build:
   cargo build

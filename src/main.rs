@@ -2,8 +2,12 @@ use expandem::{
     Action,
     parse_options,
 };
+use std::process::ExitCode;
+use std::time::Instant;
 
-fn main() {
+fn main() -> ExitCode {
+    let started = Instant::now();
+
     // env_logger::Builder::new()
     //     .parse_write_style("RUST_LOG_STYLE")
     //     .filter_level(log::LevelFilter::Trace)
@@ -14,38 +18,49 @@ fn main() {
         .default_filter_or("error,expandem::daemon=warn");
     env_logger::init_from_env(filter);
 
-    let mut args = std::env::args();
-    let bin = args.next();
-
-    let options = match parse_options(bin.as_deref(), args) {
+    let options = match parse_options(std::env::args_os()) {
         Ok(Action::Expand(it)) => it,
         Ok(Action::StopDaemons) => return finish(expandem::stop_daemons()),
         Ok(Action::ServeDaemon(socket)) => {
             return finish(expandem::serve_daemon(&socket));
         }
-        Err((stderr, exit_code)) => {
-            eprintln!("{stderr}");
-            std::process::exit(exit_code);
+        Ok(Action::Autocomplete(script)) => {
+            print!("{script}");
+            return ExitCode::SUCCESS;
         }
+        Err(err) => err.exit(),
     };
 
-    let mut failed = false;
-    expandem::expand(&options, |source, output| {
-        let written =
-            output.and_then(|it| expandem::write_output(&options, source, &it));
+    let mut exit_code = ExitCode::SUCCESS;
+    let unmatched = expandem::expand(&options, |source, expansion| {
+        let path = source.path.display();
+        let written = expansion.and_then(|it| {
+            if options.timed {
+                eprintln!("time: {path}: {:.1?}", it.elapsed);
+            }
+            if let Some(warning) = &it.warning {
+                eprintln!("warning: {path}: {warning}");
+            }
+            return source.write(&it.output);
+        });
         if let Err(err) = written {
-            eprintln!("{}: {err}", source.display());
-            failed = true;
+            eprintln!("{path}: {err}");
+            exit_code = ExitCode::FAILURE;
         }
     });
-    if failed {
-        std::process::exit(1);
+    for selector in unmatched {
+        eprintln!("warning: no macro matches `{selector}`");
     }
+    if options.timed {
+        eprintln!("time: total: {:.1?}", started.elapsed());
+    }
+    return exit_code;
 }
 
-fn finish(result: Result<(), expandem::ExpandemError>) {
+fn finish(result: Result<(), expandem::ExpandemError>) -> ExitCode {
     if let Err(err) = result {
         eprintln!("{err}");
-        std::process::exit(1);
+        return ExitCode::FAILURE;
     }
+    return ExitCode::SUCCESS;
 }

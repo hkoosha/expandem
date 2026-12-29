@@ -4,7 +4,10 @@
 //! its [`Workspace`] on every request, see there for what is reused. Whatever
 //! goes wrong, the client expands the sources itself.
 
-use crate::internal::expand_next;
+use crate::internal::{
+    Expansion,
+    expand_next,
+};
 use crate::workspace::Workspace;
 use crate::{
     ExpandemError,
@@ -71,8 +74,8 @@ use std::time::{
     Instant,
 };
 
-/// Makes the executable run [`serve`].
-pub(crate) const SERVE_FLAG: &str = "--serve-daemon";
+/// Makes the executable run [`serve`]. The name of an option, without dashes.
+pub(crate) const SERVE_FLAG: &str = "serve-daemon";
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -128,7 +131,7 @@ enum Request {
 
 /// Results by index into the requested sources. Sources that the workspace of
 /// the first one does not own are missing.
-pub(crate) type Response = Vec<(usize, Result<String, String>)>;
+pub(crate) type Response = Vec<(usize, Result<Expansion, String>)>;
 
 /// Expands the first of `sources`, and every other one its workspace owns, in
 /// the daemon of that workspace. Starts the daemon if there is none.
@@ -364,7 +367,7 @@ fn connect_or_start(
     }
 
     let mut command = Command::new(env::current_exe()?);
-    command.arg(SERVE_FLAG).arg(socket);
+    command.arg(format!("--{SERVE_FLAG}")).arg(socket);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

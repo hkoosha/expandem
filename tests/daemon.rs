@@ -364,6 +364,127 @@ fn uses_the_environment_of_each_client() {
 }
 
 #[test]
+fn warns_of_selectors_that_match_no_macro() {
+    let project = Project::new("selectors");
+    project.write("app/src/main.rs", &format!("{MAIN}\nmod other;\n"));
+    project.write(
+        "app/src/other.rs",
+        "macro_rules! only_here { () => {} }\nonly_here!();\n\
+         #[derive(Clone)]\nstruct Other;\n",
+    );
+    let both = ["-f", "app/src/main.rs", "-f", "app/src/other.rs"];
+    let stderr = |args: &[&str]| {
+        let args = [both.as_slice(), &["-o", "out"], args].concat();
+        let run = |args: &[&str]| {
+            let output = project.command(args).output().unwrap();
+            return String::from_utf8(output.stderr).unwrap();
+        };
+        let cold = run(&args);
+        assert_eq!(run(&[["--daemon"].as_slice(), &args].concat()), cold);
+        return cold;
+    };
+    let missing = "warning: no macro matches `macros::missing`\n";
+
+    assert_eq!(stderr(&[]), "");
+    // Each matches in one of the files only: by import path, as written, and a
+    // macro that is not expanded without `--include-core`.
+    assert_eq!(stderr(&["macros::*", "only_here", "Clone"]), "");
+    assert_eq!(stderr(&["macros::missing", "rule"]), missing);
+    assert_eq!(stderr(&["-n", "macros::missing", "rule"]), missing);
+    assert_eq!(
+        stderr(&["macros::missing", "absent::**"]),
+        format!("warning: no macro matches `absent::**`\n{missing}"),
+    );
+    // The source that fails might have used the macro.
+    let failed = stderr(&["-f", "app/src/absent.rs", "macros::missing"]);
+    assert!(failed.contains("app/src/absent.rs: "), "{failed}");
+    assert!(!failed.contains("no macro matches"), "{failed}");
+}
+
+#[test]
+fn fix_formats_with_the_configuration_of_the_workspace() {
+    let project = Project::new("format");
+    // rustfmt gives up on a match with a literal that exceeds the width.
+    let long = "x".repeat(120);
+    let source = format!(
+        r#"
+macro_rules! long {{ ($it:expr) => {{ match $it {{
+    0 => {{ let a = 1; a.to_string() }}
+    1 => String::from("{long}").trim().to_owned(),
+    _ => {{ if $it > 2 {{ String::new() }} else {{ String::from("b") }} }}
+}}.trim().to_owned() }} }}
+fn value(it: u8) -> String {{ 
+    return long!(it); 
+}}
+fn main() {{ value(1); }}
+"#
+    );
+    project.write("app/src/main.rs", &source);
+    project.write("rustfmt.toml", "tab_spaces = 3\n");
+    let run = |args: &[&str], rustfmt: &str| {
+        let output = project
+            .command(&[&["--fix", "app/src/main.rs"], args].concat())
+            .env("RUSTFMT", rustfmt)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(&long), "{stdout}");
+        assert!(!stdout.contains("long!(it)"), "{stdout}");
+        for line in stdout.lines() {
+            assert_eq!(line, line.trim_end(), "{stdout}");
+        }
+        return (stdout, String::from_utf8(output.stderr).unwrap());
+    };
+
+    let (cold, stderr) = run(&[], "");
+    assert_eq!(stderr, "");
+    assert!(cold.contains("\nfn main() {\n   value(1);\n}\n"), "{cold}");
+    assert_eq!(run(&["--daemon"], ""), (cold, stderr));
+
+    // Without rustfmt, the result is not lost.
+    let (cold, stderr) = run(&[], "absent-rustfmt");
+    assert!(cold.contains("fn main() { value(1); }"), "{cold}");
+    let warning = "warning: app/src/main.rs: not formatted: ";
+    assert!(stderr.starts_with(warning), "{stderr}");
+    assert_eq!(run(&["--daemon"], "absent-rustfmt"), (cold, stderr));
+}
+
+#[test]
+fn expands_globs_and_times_them() {
+    let project = Project::new("globs");
+    let run = |args: &[&str]| {
+        let output = project.command(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        return String::from_utf8(output.stderr).unwrap();
+    };
+    let read = |path: &str| fs::read_to_string(project.dir.join(path)).unwrap();
+    let expanded = "\"template1 v1 call0\"";
+
+    // The second run finds the result of the first one.
+    for args in [["-t"].as_slice(), &["-t", "--daemon"]] {
+        let glob = ["-g", "app/**/m*.rs:_exp", "macros::*"];
+        let stderr = run(&[args, &glob].concat());
+        let lines = stderr.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2, "{stderr}");
+        assert!(lines[0].starts_with("time: app/src/main.rs: "), "{stderr}");
+        assert!(lines[1].starts_with("time: total: "), "{stderr}");
+        assert!(read("app/src/main_exp.rs").contains(expanded));
+        assert_eq!(read("app/src/main.rs"), MAIN);
+    }
+    assert!(!project.dir.join("app/src/main_exp_exp.rs").exists());
+
+    let main = ["-g", "app/src/main.rs", "macros::*"];
+    assert_eq!(run(&[main.as_slice(), &["-o", "out"]].concat()), "");
+    assert!(read("out/app/src/main.rs").contains(expanded));
+    assert_eq!(read("app/src/main.rs"), MAIN);
+
+    assert_eq!(run(&main), "");
+    assert!(read("app/src/main.rs").contains(expanded));
+}
+
+#[test]
 fn survives_an_interrupted_client() {
     let project = Project::new("interrupted");
     project.write("macros/template.txt", "hang");

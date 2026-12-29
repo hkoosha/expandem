@@ -1,6 +1,10 @@
 #[cfg(test)]
 mod tests {
+    use crate::Source;
+    use crate::format::drop_trailing_blanks;
+    use crate::glob;
     use crate::internal::{
+        Expansion,
         expand_file,
         macro_path_matches,
         remove_redundant_delimiters,
@@ -23,14 +27,37 @@ mod tests {
         },
     };
     use ra_ap_test_fixture::WithFixture;
-    use std::path::PathBuf;
+    use ra_ap_vfs::FileId;
+    use std::fs;
+    use std::path::{
+        Path,
+        PathBuf,
+    };
 
-    fn parse(args: &[&str]) -> Result<crate::Options, (String, i32)> {
-        let args = args.iter().map(|it| (*it).to_owned());
-        return crate::parse_options(None, args).map(|it| match it {
+    fn parse(args: &[&str]) -> Result<crate::Options, clap::Error> {
+        let args = [&["expandem"], args].concat();
+        return crate::parse_options(args).map(|it| match it {
             crate::Action::Expand(options) => options,
             other => panic!("expected options, got {other:?}"),
         });
+    }
+
+    fn paths(options: &crate::Options) -> Vec<&Path> {
+        return options.sources.iter().map(|it| it.path.as_path()).collect();
+    }
+
+    #[test]
+    fn drops_trailing_blanks_except_in_literals_and_documentation() {
+        let source = "/// kept  \n//! kept  \nfn f() { \t\n  \n    // gone  \n    \
+                      /* gone \n */ \r\n    g(\"kept  \n\", r#\"kept \n\"#); // gone ";
+        assert_eq!(
+            drop_trailing_blanks(source),
+            "/// kept  \n//! kept  \nfn f() {\n\n    // gone\n    \
+             /* gone\n */\r\n    g(\"kept  \n\", r#\"kept \n\"#); // gone",
+        );
+        // Neither valid syntax nor terminated.
+        assert_eq!(drop_trailing_blanks("} fn ( \n\"a \n"), "} fn (\n\"a \n");
+        assert_eq!(drop_trailing_blanks("a  \n  "), "a\n");
     }
 
     #[test]
@@ -38,17 +65,227 @@ mod tests {
         let options =
             parse(&["-f", "a.rs", "--file", "b.rs", "-o", "out", "x::m"])
                 .unwrap();
-        assert_eq!(options.sources, ["a.rs", "b.rs"].map(PathBuf::from));
+        assert_eq!(paths(&options), ["a.rs", "b.rs"].map(Path::new));
+        assert_eq!(options.macros, ["x::m".to_owned()].into());
+
+        let options = parse(&["-g", "src/main.rs", "x::m"]).unwrap();
+        assert_eq!(paths(&options), ["src/main.rs"].map(Path::new));
         assert_eq!(options.macros, ["x::m".to_owned()].into());
 
         let options = parse(&["a.rs", "x::m"]).unwrap();
-        assert_eq!(options.sources, ["a.rs"].map(PathBuf::from));
+        assert_eq!(paths(&options), ["a.rs"].map(Path::new));
         assert_eq!(options.macros, ["x::m".to_owned()].into());
+    }
+
+    /// An empty directory, removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let name = format!("expandem-{name}-{}", std::process::id());
+            // Resolved, as the current directory may be compared to it.
+            let dir =
+                fs::canonicalize(std::env::temp_dir()).unwrap().join(name);
+            _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            return TempDir(dir);
+        }
+
+        fn files(
+            &self,
+            paths: &[&str],
+        ) {
+            for path in paths {
+                let path = self.0.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "").unwrap();
+            }
+        }
+
+        fn glob(
+            &self,
+            pattern: &str,
+        ) -> Vec<String> {
+            let pattern = format!("{}/{pattern}", self.0.display());
+            return glob::expand(&pattern)
+                .into_iter()
+                .map(|it| {
+                    let path = it.strip_prefix(&self.0).unwrap();
+                    path.to_str().unwrap().to_owned()
+                })
+                .collect();
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn globs_match_as_in_bash() {
+        let dir = TempDir::new("globs");
+        dir.files(&[
+            "top.rs",
+            "topxrs",
+            "a/1.rs",
+            "a/22.rs",
+            "a/[1].rs",
+            "a/.dot.rs",
+            "a/b/c/3.rs",
+            ".hidden/4.rs",
+        ]);
+
+        // A dot is literal, a directory is not a file.
+        assert_eq!(dir.glob("*.rs"), ["top.rs"]);
+        assert_eq!(dir.glob("*"), ["top.rs", "topxrs"]);
+        assert_eq!(dir.glob("a/?.rs"), ["a/1.rs"]);
+        assert_eq!(dir.glob("a/*?2*.rs"), ["a/22.rs"]);
+        // Neither a class nor a brace expansion.
+        assert_eq!(dir.glob("a/[1]*"), ["a/[1].rs"]);
+        assert!(dir.glob("a/{1,22}.rs").is_empty());
+        // Only `**` as a whole name recurses, also into no directory at all.
+        assert_eq!(dir.glob("a/**/3.rs"), ["a/b/c/3.rs"]);
+        assert_eq!(dir.glob("a/**/1.rs"), ["a/1.rs"]);
+        assert!(dir.glob("a**3.rs").is_empty());
+        assert_eq!(dir.glob("a/b/**"), ["a/b/c/3.rs"]);
+        assert_eq!(
+            dir.glob("**/**/*.rs"),
+            ["a/1.rs", "a/22.rs", "a/[1].rs", "a/b/c/3.rs", "top.rs"],
+        );
+        // Names with a leading dot need one in the glob.
+        assert_eq!(dir.glob("a/.*"), ["a/.dot.rs"]);
+        assert_eq!(dir.glob(".h*/*.rs"), [".hidden/4.rs"]);
+        assert!(dir.glob("*/").is_empty());
+        assert!(dir.glob("*.rs/.").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_globs_do_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("symlinks");
+        dir.files(&["a/1.rs", "a/b/2.rs"]);
+        symlink(&dir.0, dir.0.join("a/b/loop")).unwrap();
+        symlink("1.rs", dir.0.join("a/file.rs")).unwrap();
+
+        assert_eq!(dir.glob("**/*.rs"), ["a/1.rs", "a/b/2.rs", "a/file.rs"]);
+        assert_eq!(dir.glob("a/b/*/a/?.rs"), ["a/b/loop/a/1.rs"]);
+    }
+
+    #[test]
+    fn globs_write_next_to_their_sources_or_below_the_output_directory() {
+        let destination = |args: &[&str]| {
+            let mut options = parse(args).unwrap();
+            assert_eq!(options.sources.len(), 1);
+            return options.sources.remove(0).destination.unwrap();
+        };
+        let main = Path::new("src/main.rs");
+        assert_eq!(destination(&["-g", "src/m?in.rs"]), main);
+        assert_eq!(destination(&["-g", "src/m?in.rs:"]), main);
+        assert_eq!(
+            destination(&["--glob", "src/m?in.rs:_exp"]),
+            Path::new("src/main_exp.rs"),
+        );
+        assert_eq!(
+            destination(&["-g", "src/m?in.rs", "-o", "out"]),
+            Path::new("out/src/main.rs"),
+        );
+        assert_eq!(
+            destination(&["-g", "./src/../src/m?in.rs:_exp", "-o", "out"]),
+            Path::new("out/src/main_exp.rs"),
+        );
+        assert_eq!(
+            destination(&["-g", "src/m?in.rs:_exp", "-o", "out", "-i"]),
+            Path::new("src/main_exp.rs"),
+        );
+        // Before the last extension, or at the end without one.
+        assert_eq!(
+            destination(&["-g", "tests/../LICENS?:.x"]),
+            Path::new("tests/../LICENSE.x"),
+        );
+
+        for args in [["-g", "src/absent*.rs"], ["-g", "src/main.rs:a/b"]] {
+            assert_eq!(parse(&args).unwrap_err().exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn globs_skip_the_results_of_other_sources() {
+        let dir = TempDir::new("results");
+        dir.files(&["a.b.rs", "a.b_exp.rs", "c.rs", "d_exp.rs"]);
+        let source = |path: &str, destination: &str| Source {
+            path: dir.0.join(path),
+            destination: Some(dir.0.join(destination)),
+        };
+        let glob = format!("{}/*.rs", dir.0.display());
+
+        let options = parse(&["-g", &format!("{glob}:_exp")]).unwrap();
+        assert_eq!(
+            options.sources,
+            [
+                source("a.b.rs", "a.b_exp.rs"),
+                source("c.rs", "c_exp.rs"),
+                source("d_exp.rs", "d_exp_exp.rs"),
+            ],
+        );
+        // Without a suffix, nothing is the result of another source. A file
+        // that two globs match is expanded once.
+        let options = parse(&["-g", &glob, "-g", &glob]).unwrap();
+        assert_eq!(options.sources.len(), 4);
+    }
+
+    #[test]
+    fn last_of_timed_and_no_timed_wins() {
+        let timed = |args: &[&str]| parse(args).unwrap().timed;
+        assert!(!timed(&["a.rs"]));
+        assert!(timed(&["a.rs", "-t"]));
+        assert!(!timed(&["a.rs", "--timed", "--no-timed"]));
+        assert!(timed(&["a.rs", "--no-timed", "--timed"]));
+    }
+
+    #[test]
+    fn autocomplete_excludes_other_options() {
+        let parse = |args: &[&str]| {
+            crate::parse_options([&["expandem"], args].concat())
+        };
+        let script = parse(&["--autocomplete", "bash"]).unwrap();
+        assert!(
+            matches!(&script, crate::Action::Autocomplete(it) if it.contains("--glob")),
+            "{script:?}",
+        );
+        for args in [
+            ["--autocomplete", "bash", "--fix"].as_slice(),
+            &["--autocomplete", "bash", "-f", "a.rs"],
+            &["--autocomplete", "bash", "a.rs"],
+            &["--autocomplete", "bash", "--stop-daemon"],
+            &["--autocomplete", "nonsense"],
+            &["--autocomplete"],
+        ] {
+            assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn zero_max_depth_means_no_limit() {
+        let depth = |args| parse(args).map(|it| it.max_depth);
+        assert_eq!(depth(&["a.rs"]).unwrap(), 128);
+        assert_eq!(depth(&["a.rs", "--max-depth", "3"]).unwrap(), 3);
+        assert_eq!(depth(&["a.rs", "--max-depth", "0"]).unwrap(), usize::MAX);
+        assert_eq!(
+            depth(&["a.rs", "--max-depth", "x"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
     }
 
     #[test]
     fn several_sources_require_a_destination() {
-        assert_eq!(parse(&["-f", "a.rs", "-f", "b.rs"]).unwrap_err().1, 2);
+        let error = parse(&["-f", "a.rs", "-f", "b.rs"]).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
         assert!(parse(&["-f", "a.rs", "-f", "b.rs", "-i"]).is_ok());
         assert!(parse(&["-f", "a.rs", "-f", "b.rs", "-o", "out"]).is_ok());
         assert!(parse(&["-f", "a.rs"]).is_ok());
@@ -489,9 +726,22 @@ fn unexpanded() { example!(return { untouched }); }
         ));
         let file_id = files[0].file_id(&db);
         let source = db.file_text(file_id).text(&db).to_string();
-        let mut files = [(file_id, simplify_syntax(source))];
-        simplify_path_prefixes(&mut db, &mut files);
-        return std::mem::take(&mut files[0].1);
+        return shorten_paths(&mut db, file_id, simplify_syntax(source));
+    }
+
+    fn shorten_paths(
+        db: &mut RootDatabase,
+        file_id: FileId,
+        output: String,
+    ) -> String {
+        let expansion = Expansion {
+            output,
+            ..Expansion::default()
+        };
+        let mut files = [(file_id, expansion)];
+        simplify_path_prefixes(db, &mut files);
+        let [(_, expansion)] = files;
+        return expansion.output;
     }
 
     struct Unparenthesize;
@@ -576,9 +826,7 @@ fn unexpanded() { example!(return { untouched }); }
         let (mut db, files) = RootDatabase::with_many_files(fixture);
         let file_id = files[0].file_id(&db);
         let source = db.file_text(file_id).text(&db).to_string();
-        let mut files = [(file_id, source)];
-        simplify_path_prefixes(&mut db, &mut files);
-        let [(_, output)] = files;
+        let output = shorten_paths(&mut db, file_id, source);
         let parsed = SourceFile::parse(&output, Edition::CURRENT);
         assert!(parsed.errors().is_empty(), "{output}");
         return parsed.tree();
@@ -707,7 +955,9 @@ struct Unit;
 "#,
         );
         let options = parse(&["main.rs"]).unwrap();
-        let output = expand_file(&db, files[0].file_id(&db), &options).unwrap();
+        let output = expand_file(&db, files[0].file_id(&db), &options)
+            .unwrap()
+            .output;
 
         assert!(
             output.starts_with("#[derive(Clone, Copy)]\nstruct Unit;\n"),
@@ -715,5 +965,235 @@ struct Unit;
         );
         assert!(!output.contains("DeriveIdentity"), "{output}");
         assert_eq!(output.matches("struct Unit").count(), 2, "{output}");
+    }
+
+    fn expanded(
+        fixture: &str,
+        macros: &[&str],
+    ) -> String {
+        let (mut db, files) = RootDatabase::with_many_files(fixture);
+        db.enable_proc_attr_macros();
+        let options = parse(&[&["main.rs"], macros].concat()).unwrap();
+        return expand_file(&db, files[0].file_id(&db), &options)
+            .unwrap()
+            .output;
+    }
+
+    #[test]
+    fn selects_imported_macros_by_dependency_path() {
+        let fixture = r#"
+//- /main.rs crate:main deps:facade,other
+use facade::{nested::deep, reexported, top as renamed};
+use other::unrelated;
+renamed!();
+reexported!();
+deep!();
+unrelated!();
+//- /facade.rs crate:facade deps:helper
+pub use helper::reexported;
+#[macro_export]
+macro_rules! top { () => { struct Top; } }
+pub mod nested {
+    pub use crate::hidden_deep as deep;
+    pub use super::nested as cycle;
+}
+#[macro_export]
+macro_rules! hidden_deep { () => { struct Deep; } }
+//- /helper.rs crate:helper
+#[macro_export]
+macro_rules! reexported { () => { struct Reexported; } }
+//- /other.rs crate:other
+#[macro_export]
+macro_rules! unrelated { () => { struct Unrelated; } }
+"#;
+        let selects = |selectors: &[&str]| {
+            let output = expanded(fixture, selectors);
+            return ["Top", "Reexported", "Deep", "Unrelated"]
+                .into_iter()
+                .filter(|it| output.contains(&format!("struct {it};")))
+                .collect::<Vec<_>>();
+        };
+
+        assert_eq!(selects(&["facade::**"]), ["Top", "Reexported", "Deep"]);
+        assert_eq!(selects(&["::facade::top"]), ["Top"]);
+        assert_eq!(selects(&["facade::reexported"]), ["Reexported"]);
+        assert_eq!(selects(&["facade::nested::*"]), ["Deep"]);
+        assert_eq!(selects(&["facade::nested::deep"]), ["Deep"]);
+        assert_eq!(selects(&["renamed"]), ["Top"]);
+        assert_eq!(selects(&["-n", "facade::**"]), ["Unrelated"]);
+        assert!(selects(&["facade::missing", "missing::**"]).is_empty());
+    }
+
+    #[test]
+    fn private_imports_of_a_dependency_are_not_on_its_path() {
+        let output = expanded(
+            r#"
+//- /main.rs crate:main deps:facade,helper
+use helper::imported;
+imported!();
+//- /facade.rs crate:facade deps:helper
+use helper::imported;
+//- /helper.rs crate:helper
+#[macro_export]
+macro_rules! imported { () => { struct Imported; } }
+"#,
+            &["facade::**", "facade::imported"],
+        );
+        assert!(output.contains("imported!();"), "{output}");
+    }
+
+    #[test]
+    fn local_wildcard_selects_local_macros_only() {
+        let output = expanded(
+            r#"
+//- /main.rs crate:main deps:helper
+use helper::imported;
+mod inner {
+    macro_rules! local { () => { struct Local; } }
+    pub(crate) use local;
+}
+use inner::local;
+local!();
+imported!();
+//- /helper.rs crate:helper
+#[macro_export]
+macro_rules! imported { () => { struct Imported; } }
+"#,
+            &["crate::**"],
+        );
+        assert!(output.contains("\nstruct Local;"), "{output}");
+        assert!(output.contains("imported!();"), "{output}");
+    }
+
+    #[test]
+    fn selects_imported_procedural_macros_by_dependency_path() {
+        let output = expanded(
+            r#"
+//- proc_macros: identity, derive_identity
+//- minicore: derive
+//- /main.rs crate:main
+use proc_macros::{DeriveIdentity, identity};
+#[identity]
+struct Attribute;
+#[derive(DeriveIdentity)]
+struct Derive;
+"#,
+            &["proc_macros::**"],
+        );
+        assert!(!output.contains("#["), "{output}");
+        assert_eq!(output.matches("struct Derive").count(), 2, "{output}");
+    }
+}
+
+#[cfg(test)]
+mod expansion_errors {
+    use crate::internal::expand_file;
+    use ra_ap_ide::RootDatabase;
+    use ra_ap_test_fixture::WithFixture;
+
+    fn error(fixture: &str) -> String {
+        let (db, files) = RootDatabase::with_many_files(fixture);
+        let crate::Action::Expand(options) =
+            crate::parse_options(["expandem", "main.rs"]).unwrap()
+        else {
+            panic!("expected options");
+        };
+        return expand_file(&db, files[0].file_id(&db), &options)
+            .unwrap_err()
+            .to_string();
+    }
+
+    #[test]
+    fn names_missing_macros() {
+        assert_eq!(
+            error(
+                "//- /main.rs crate:main\nfn main() {\n    a::absent!();\n}\n"
+            ),
+            "could not expand `a::absent!` on line 2: no such macro in scope",
+        );
+        // A module of the same name is not a macro.
+        assert_eq!(
+            error("//- /main.rs crate:main\nmod absent {}\n\nabsent!();\n"),
+            "could not expand `absent!` on line 3: no such macro in scope",
+        );
+    }
+
+    #[test]
+    fn locates_macros_in_expansions_in_the_source() {
+        // Written by the macro: the line of the outer call.
+        assert_eq!(
+            error(
+                "//- /main.rs crate:main
+macro_rules! outer { () => { absent!(); } }
+
+fn main() {
+    outer!();
+}
+"
+            ),
+            "could not expand `absent!` on line 4: no such macro in scope",
+        );
+        // Passed to the macro: its own line.
+        assert_eq!(
+            error(
+                "//- /main.rs crate:main
+macro_rules! outer { ($($it:tt)*) => { $($it)* } }
+fn main() {
+    outer! {
+        absent!();
+    }
+}
+"
+            ),
+            "could not expand `absent!` on line 4: no such macro in scope",
+        );
+    }
+
+    #[test]
+    fn names_the_attribute_disabling_a_macro() {
+        assert_eq!(
+            error(
+                "//- /main.rs crate:main
+macro_rules! present { () => {} }
+#[cfg(not(absent))]
+mod enabled {
+    #[cfg(absent)]
+    fn disabled() {
+        present!();
+    }
+}
+"
+            ),
+            "could not expand `present!` on line 6: \
+             the code is disabled by `#[cfg(absent)]`",
+        );
+        assert_eq!(
+            error(
+                "//- proc_macros: derive_identity
+//- minicore: derive
+//- /main.rs crate:main
+#[cfg(absent)]
+#[derive(proc_macros::DeriveIdentity)]
+struct Disabled;
+"
+            ),
+            "could not expand `derive(proc_macros::DeriveIdentity)` on line 2: \
+             the code is disabled by `#[cfg(absent)]`",
+        );
+    }
+
+    #[test]
+    fn tells_unanalyzed_macros_from_missing_ones() {
+        assert_eq!(
+            error(
+                "//- /main.rs crate:main
+macro_rules! present { () => {} }
+#[cfg_attr(all(), cfg(absent))]
+present!();
+"
+            ),
+            "could not expand `present!` on line 3: \
+             rust-analyzer did not analyze this use of it",
+        );
     }
 }
