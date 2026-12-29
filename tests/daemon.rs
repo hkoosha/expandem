@@ -199,7 +199,7 @@ macro_rules! config {{ () => {{ const CONFIG: bool = false; }} }}
 
 impl Drop for Project {
     fn drop(&mut self) {
-        _ = self.command(&["--stop-daemon"]).status();
+        _ = self.command(&["--daemon-stop"]).status();
     }
 }
 
@@ -310,6 +310,35 @@ fn takes_limits_from_the_environment() {
 }
 
 #[test]
+fn ignores_the_daemon_on_request() {
+    let project = Project::new("ignored");
+    let run = |flag: &str| {
+        let output = project
+            .command(&[flag, "app/src/main.rs"])
+            .env("EXPANDEM_DAEMON_MAX_REQUESTS", "2")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        return output.stdout;
+    };
+    let ignored = run("--daemon-ignore");
+    assert_eq!(project.sockets(), 0);
+
+    // The daemon exits after its second request. It would do so too early, and
+    // the last request would start another, if the one between them counted.
+    assert_eq!(run("--daemon"), ignored);
+    assert_eq!(run("--daemon-ignore"), ignored);
+    assert_eq!(project.sockets(), 1);
+    assert_eq!(run("--daemon"), ignored);
+    let started = Instant::now();
+    while project.sockets() != 0 {
+        assert!(started.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn replaces_the_daemon_of_another_executable() {
     let project = Project::new("executables");
     let copy = project.dir.join("copy");
@@ -355,7 +384,7 @@ fn uses_the_environment_of_each_client() {
 
     assert!(
         project
-            .command(&["--stop-daemon"])
+            .command(&["--daemon-stop"])
             .status()
             .unwrap()
             .success()
@@ -387,7 +416,7 @@ fn warns_of_selectors_that_match_no_macro() {
 
     assert_eq!(stderr(&[]), "");
     // Each matches in one of the files only: by import path, as written, and a
-    // macro that is not expanded without `--include-core`.
+    // macro that is not expanded without `--with-core`.
     assert_eq!(stderr(&["macros::*", "only_here", "Clone"]), "");
     assert_eq!(stderr(&["macros::missing", "rule"]), missing);
     assert_eq!(stderr(&["-n", "macros::missing", "rule"]), missing);

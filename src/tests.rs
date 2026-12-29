@@ -197,10 +197,6 @@ mod tests {
             destination(&["-g", "./src/../src/m?in.rs:_exp", "-o", "out"]),
             Path::new("out/src/main_exp.rs"),
         );
-        assert_eq!(
-            destination(&["-g", "src/m?in.rs:_exp", "-o", "out", "-i"]),
-            Path::new("src/main_exp.rs"),
-        );
         // Before the last extension, or at the end without one.
         assert_eq!(
             destination(&["-g", "tests/../LICENS?:.x"]),
@@ -247,6 +243,33 @@ mod tests {
     }
 
     #[test]
+    fn last_of_with_and_without_wins() {
+        let included = |args: &[&str]| {
+            let it = parse(&[&["a.rs"], args].concat()).unwrap();
+            return [it.with_std, it.with_core, it.with_alloc];
+        };
+        let all = ["--with-std", "--with-core", "--with-alloc"];
+        assert_eq!(included(&[]), [false; 3]);
+        assert_eq!(included(&all), [true; 3]);
+
+        let excludes = ["--without-std", "--without-core", "--without-alloc"];
+        for (index, (include, exclude)) in
+            all.into_iter().zip(excludes).enumerate()
+        {
+            let only = std::array::from_fn(|it| it == index);
+            assert_eq!(included(&[exclude]), [false; 3]);
+            assert_eq!(included(&[include, exclude]), [false; 3]);
+            assert_eq!(included(&[exclude, include]), only);
+            assert_eq!(included(&[include, exclude, include]), only);
+            assert_eq!(included(&[exclude, include, exclude]), [false; 3]);
+
+            // The others stay included.
+            let others = std::array::from_fn(|it| it != index);
+            assert_eq!(included(&[&all[..], &[exclude]].concat()), others);
+        }
+    }
+
+    #[test]
     fn autocomplete_excludes_other_options() {
         let parse = |args: &[&str]| {
             crate::parse_options([&["expandem"], args].concat())
@@ -260,7 +283,7 @@ mod tests {
             ["--autocomplete", "bash", "--fix"].as_slice(),
             &["--autocomplete", "bash", "-f", "a.rs"],
             &["--autocomplete", "bash", "a.rs"],
-            &["--autocomplete", "bash", "--stop-daemon"],
+            &["--autocomplete", "bash", "--daemon-stop"],
             &["--autocomplete", "nonsense"],
             &["--autocomplete"],
         ] {
@@ -289,6 +312,35 @@ mod tests {
         assert!(parse(&["-f", "a.rs", "-f", "b.rs", "-i"]).is_ok());
         assert!(parse(&["-f", "a.rs", "-f", "b.rs", "-o", "out"]).is_ok());
         assert!(parse(&["-f", "a.rs"]).is_ok());
+    }
+
+    #[test]
+    fn rejects_conflicting_options() {
+        for args in [
+            ["-f", "a.rs", "-i", "-o", "out"].as_slice(),
+            &["-g", "src/main.rs", "-o", "out", "-i"],
+            &["a.rs", "--in-place", "--out-dir", "out"],
+            &["-f", "a.rs", "-g", "src/main.rs"],
+            &["--glob", "src/main.rs", "--file", "a.rs"],
+            &["a.rs", "-d", "--daemon-ignore"],
+            &["a.rs", "--daemon-ignore", "--daemon"],
+            &["-d", "--daemon-stop"],
+            &["--daemon-stop", "-d"],
+            &["--daemon-ignore", "--daemon-stop"],
+            &["--daemon-stop", "--daemon-ignore"],
+        ] {
+            let error = parse(args).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}: {error}",
+            );
+        }
+
+        assert!(!parse(&["a.rs", "--daemon-ignore"]).unwrap().daemon);
+        let action =
+            crate::parse_options(["expandem", "--daemon-stop"]).unwrap();
+        assert!(matches!(action, crate::Action::StopDaemons));
     }
 
     fn unwrap_true_branches(source: &str) -> String {
@@ -1120,10 +1172,7 @@ struct Unit;
                     #[cfg_attr(absent, derive(Clone))]\nstruct Unit;";
         let selector = "proc_macros::input_replace";
         assert_eq!(expanded(fixture, &[selector]).trim(), kept);
-        assert_eq!(
-            expanded(fixture, &[selector, "--include-core"]).trim(),
-            kept,
-        );
+        assert_eq!(expanded(fixture, &[selector, "--with-core"]).trim(), kept,);
     }
 
     #[test]
@@ -1143,6 +1192,32 @@ struct Unit;
         assert_eq!(output.matches("input_replace").count(), 1, "{output}");
         assert_eq!(output.matches("derive(Clone)").count(), 1, "{output}");
     }
+
+    #[test]
+    fn expands_macros_of_alloc_only_on_request() {
+        let fixture = r#"
+//- /main.rs crate:main deps:std
+std::vector!();
+mine!();
+macro_rules! mine { () => { struct Mine; } }
+//- /std.rs crate:std deps:alloc
+pub use alloc::vector;
+//- /alloc.rs crate:alloc
+#[macro_export]
+macro_rules! vector { () => { struct Vector; } }
+"#;
+        for (args, vector, mine) in [
+            ([].as_slice(), false, true),
+            (&["--with-std", "--with-core"], false, true),
+            (&["std::vector"], false, false),
+            (&["--with-alloc"], true, true),
+            (&["--with-alloc", "-n", "mine"], true, false),
+        ] {
+            let output = expanded(fixture, args);
+            assert_eq!(output.contains("struct Vector;"), vector, "{args:?}");
+            assert_eq!(!output.contains("mine!();"), mine, "{args:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1151,7 +1226,7 @@ mod expansion_errors {
     use ra_ap_ide::RootDatabase;
     use ra_ap_test_fixture::WithFixture;
 
-    fn error(fixture: &str) -> String {
+    fn output(fixture: &str) -> Result<String, String> {
         let (db, files) = RootDatabase::with_many_files(fixture);
         let crate::Action::Expand(options) =
             crate::parse_options(["expandem", "main.rs"]).unwrap()
@@ -1159,8 +1234,12 @@ mod expansion_errors {
             panic!("expected options");
         };
         return expand_file(&db, files[0].file_id(&db), &options)
-            .unwrap_err()
-            .to_string();
+            .map(|it| it.output)
+            .map_err(|it| it.to_string());
+    }
+
+    fn error(fixture: &str) -> String {
+        return output(fixture).unwrap_err();
     }
 
     #[test]
@@ -1210,49 +1289,51 @@ fn main() {
     }
 
     #[test]
-    fn names_the_attribute_disabling_a_macro() {
-        assert_eq!(
-            error(
-                "//- /main.rs crate:main
-macro_rules! present { () => {} }
+    fn leaves_macros_in_disabled_code_as_written() {
+        let fixture = "//- proc_macros: derive_identity
+//- minicore: derive
+//- /main.rs crate:main
+macro_rules! present { () => { struct Present; } }
+macro_rules! outer { () => {
+    fn generated() {
+        #[cfg(absent)]
+        { ::core::debug_assert!(true); }
+    }
+} }
+outer!();
 #[cfg(not(absent))]
 mod enabled {
     #[cfg(absent)]
-    fn disabled() {
-        present!();
-    }
+    fn disabled() { present!(); }
+    present!();
 }
-"
-            ),
-            "could not expand `present!` on line 6: \
-             the code is disabled by `#[cfg(absent)]`",
-        );
-        assert_eq!(
-            error(
-                "//- proc_macros: derive_identity
-//- minicore: derive
-//- /main.rs crate:main
+#[cfg_attr(all(), cfg(absent))]
+present!();
 #[cfg(absent)]
 #[derive(proc_macros::DeriveIdentity)]
 struct Disabled;
-"
-            ),
-            "could not expand `derive(proc_macros::DeriveIdentity)` on line 2: \
-             the code is disabled by `#[cfg(absent)]`",
-        );
+";
+        let output = output(fixture).unwrap();
+        assert_eq!(output.matches("debug_assert!").count(), 2, "{output}");
+        assert!(output.contains("fn disabled() { present!(); }"), "{output}");
+        assert!(output.contains("cfg(absent))]\npresent!();"), "{output}");
+        assert!(output.contains("DeriveIdentity)]\nstruct"), "{output}");
+        // Only the one in enabled code is expanded.
+        assert_eq!(output.matches("present!();").count(), 2, "{output}");
     }
 
     #[test]
     fn tells_unanalyzed_macros_from_missing_ones() {
         assert_eq!(
             error(
-                "//- /main.rs crate:main
-macro_rules! present { () => {} }
-#[cfg_attr(all(), cfg(absent))]
-present!();
+                "//- proc_macros: derive_identity
+//- minicore: derive
+//- /main.rs crate:main
+#[derive(proc_macros::DeriveIdentity)]
+fn function() {}
 "
             ),
-            "could not expand `present!` on line 3: \
+            "could not expand `derive(proc_macros::DeriveIdentity)` on line 1: \
              rust-analyzer did not analyze this use of it",
         );
     }

@@ -8,7 +8,7 @@ A command-line tool to expand rust macros selectively, based on rust-analyzer.
 # Install from crates.io
 cargo install expandem
 
-# Expand all non-std and non-core macros:
+# Expand all macros except those of std, core, and alloc:
 expandem path/to/source.rs
 
 # Or only selected macros:
@@ -18,7 +18,7 @@ expandem path/to/source.rs my_crate::some_macro
 expandem path/to/source.rs 'my_crate::**'
 
 # Expand std macros too:
-expandem path/to/source.rs --include-std
+expandem path/to/source.rs --with-std
 
 # Cleanup the code to make it more human-readable:
 expandem path/to/source.rs --fix
@@ -74,10 +74,10 @@ The last `:` starts the suffix. If the glob itself has one, end it with another.
 
 ```shell
 $ expandem --help
-Expand Rust macros
+Expand rust macros
 
 Usage: expandem [OPTIONS] <SOURCE> [MACROS]...
-       expandem [OPTIONS] <--file <PATH>|--glob <GLOB>>... [MACROS]...
+       expandem [OPTIONS] <--file <PATH>...|--glob <GLOB>...> [MACROS]...
 
 Arguments:
   [SOURCE]     Source file to transform. Omit when passing `--file` or `--glob`; every positional is
@@ -96,26 +96,37 @@ Options:
                                 overwrite their sources unless `--out-dir` is given
   -o, --out-dir <DIR>           Directory receiving each result, at the source's path relative to
                                 the current directory
-  -i, --in-place                Write each result to the directory of its source; takes precedence
-                                over `--out-dir`. Several `--file` require one of the two
+  -i, --in-place                Write each result to the directory of its source. Several `--file`
+                                require this or `--out-dir`
       --proc-macro-srv <PATH>   Path to rust-analyzer's proc-macro server
-      --include-std             Expand macros defined by the `std` crate
-      --include-core            Expand macros defined by the `core` crate
+      --with-std                Expand macros defined by the `std` crate
+      --without-std             Undo an earlier `--with-std`
+      --with-core               Expand macros defined by the `core` crate
+      --without-core            Undo an earlier `--with-core`
+      --with-alloc              Expand macros defined by the `alloc` crate, such as `vec!` and
+                                `format!`. The expansion compiles only in a crate that has `extern
+                                crate alloc`
+      --without-alloc           Undo an earlier `--with-alloc`
   -n, --negate                  Treat the macro paths as exclusions rather than inclusions. Does not
-                                affect macros of `std` and `core`
+                                affect macros of `std`, `core`, and `alloc`
       --skip-build-scripts      Skip running build.rs scripts and proc macros
       --skip-proc-macros        Do not start the proc-macro server or expand proc macros
-  -x, --fix                     Simplify branches, return blocks, parentheses, and paths
+  -x, --fix                     Simplify branches, return blocks, parentheses, and paths. Then drop
+                                trailing blanks and run rustfmt with the configuration of the
+                                source. If that needs a nightly rustfmt, use the one of rustup's
+                                `nightly`
       --max-depth <N>           Maximum nesting depth of selected macro expansions; 0 means no limit
                                 [default: 128]
   -d, --daemon                  Keep the analysis in a background process, to make later runs
                                 faster. Every run still rereads all inputs. The daemon runs until
-                                `--stop-daemon`, unless limited by the environment variables below
+                                `--daemon-stop`, unless limited by the environment variables below
+      --daemon-ignore           Neither use nor change a background process that may be running, and
+                                leave none behind
+      --daemon-stop             Stop all background processes
   -t, --timed                   Print to stderr how long each source and the whole run took. Sources
                                 are expanded in parallel, and loading their workspace counts only
                                 towards the whole run
       --no-timed                Undo an earlier `--timed`
-      --stop-daemon             Stop all background processes
       --autocomplete <SHELL>    Print a completion script for the shell [possible values: bash,
                                 elvish, fish, powershell, zsh]
   -h, --help                    Print help

@@ -39,7 +39,9 @@ pub struct Source {
     pub destination: Option<std::path::PathBuf>,
 }
 
-// The documentation of the fields is also the help of the command line.
+// The documentation of the fields is also the help of the command line, and
+// `display_order` is their order there. The gaps are for the related options in
+// `args::Cli`.
 #[derive(Debug, Clone, clap::Args, serde::Serialize, serde::Deserialize)]
 pub struct Options {
     /// Files to transform. Those sharing a Cargo workspace share one analysis
@@ -48,7 +50,7 @@ pub struct Options {
     pub sources: Vec<Source>,
 
     /// Path to rust-analyzer's proc-macro server.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", display_order = 50)]
     pub proc_macro_srv: Option<std::path::PathBuf>,
 
     /// Paths of macros to include or exclude. An empty set selects every macro.
@@ -60,30 +62,35 @@ pub struct Options {
     pub macros: std::collections::BTreeSet<String>,
 
     /// Expand macros defined by the `std` crate.
-    #[arg(long)]
-    pub include_std: bool,
+    #[arg(long, overrides_with = "_without_std", display_order = 60)]
+    pub with_std: bool,
 
     /// Expand macros defined by the `core` crate.
-    #[arg(long)]
-    pub include_core: bool,
+    #[arg(long, overrides_with = "_without_core", display_order = 70)]
+    pub with_core: bool,
+
+    /// Expand macros defined by the `alloc` crate, such as `vec!` and `format!`.
+    /// The expansion compiles only in a crate that has `extern crate alloc`.
+    #[arg(long, overrides_with = "_without_alloc", display_order = 80)]
+    pub with_alloc: bool,
 
     /// Treat the macro paths as exclusions rather than inclusions. Does not
-    /// affect macros of `std` and `core`.
-    #[arg(short, long)]
+    /// affect macros of `std`, `core`, and `alloc`.
+    #[arg(short, long, display_order = 90)]
     pub negate: bool,
 
     /// Skip running build.rs scripts and proc macros.
-    #[arg(long)]
+    #[arg(long, display_order = 100)]
     pub skip_build_scripts: bool,
 
     /// Do not start the proc-macro server or expand proc macros.
-    #[arg(long)]
+    #[arg(long, display_order = 110)]
     pub skip_proc_macros: bool,
 
     /// Simplify branches, return blocks, parentheses, and paths. Then drop
     /// trailing blanks and run rustfmt with the configuration of the source.
     /// If that needs a nightly rustfmt, use the one of rustup's `nightly`.
-    #[arg(short = 'x', long)]
+    #[arg(short = 'x', long, display_order = 120)]
     pub fix: bool,
 
     /// Maximum nesting depth of selected macro expansions; 0 means no limit.
@@ -92,19 +99,20 @@ pub struct Options {
         value_name = "N",
         default_value = "128",
         value_parser = args::max_depth,
+        display_order = 130,
     )]
     pub max_depth: usize,
 
     /// Keep the analysis in a background process, to make later runs faster.
     /// Every run still rereads all inputs. The daemon runs until
-    /// `--stop-daemon`, unless limited by the environment variables below.
-    #[arg(short, long)]
+    /// `--daemon-stop`, unless limited by the environment variables below.
+    #[arg(short, long, display_order = 140)]
     pub daemon: bool,
 
     /// Print to stderr how long each source and the whole run took. Sources are
     /// expanded in parallel, and loading their workspace counts only towards
     /// the whole run.
-    #[arg(short, long, overrides_with = "_no_timed")]
+    #[arg(short, long, overrides_with = "_no_timed", display_order = 150)]
     pub timed: bool,
 }
 
@@ -421,6 +429,7 @@ mod internal {
     enum MacroOrigin {
         Core,
         Std,
+        Alloc,
         Other,
     }
 
@@ -1365,12 +1374,18 @@ mod internal {
                         continue;
                     }
 
-                    let expansions = self
-                        .sema
-                        .expand_derive_macro(&meta)
-                        .ok_or_else(|| {
-                            self.not_expanded(krate, &meta, meta.syntax(), None)
-                        })?;
+                    let Some(expansions) = self.sema.expand_derive_macro(&meta)
+                    else {
+                        if self.is_disabled(krate, meta.syntax()) {
+                            trace!("disabled: {meta}");
+                            continue;
+                        }
+                        return Err(self.not_expanded(
+                            &meta,
+                            meta.syntax(),
+                            None,
+                        ));
+                    };
                     if expansions.len() != entries.len() {
                         return ExpandemError::fail(
                             "could not match derive macros to their expansions",
@@ -1475,19 +1490,21 @@ mod internal {
                     continue;
                 }
 
-                let expansion = self
-                    .sema
-                    .expand_macro_call(&semantic_call)
-                    .ok_or_else(|| {
-                        // Selected calls have a path.
-                        let path = semantic_call.path().unwrap();
-                        self.not_expanded(
-                            krate,
-                            format_args!("{path}!"),
-                            path.syntax(),
-                            Some(&path),
-                        )
-                    })?;
+                let Some(expansion) =
+                    self.sema.expand_macro_call(&semantic_call)
+                else {
+                    if self.is_disabled(krate, semantic_call.syntax()) {
+                        trace!("disabled: {semantic_call:?}");
+                        continue;
+                    }
+                    // Selected calls have a path.
+                    let path = semantic_call.path().unwrap();
+                    return Err(self.not_expanded(
+                        format_args!("{path}!"),
+                        path.syntax(),
+                        Some(&path),
+                    ));
+                };
                 edits.push(Edit {
                     range: output_call.syntax().text_range(),
                     replacement: self.expand_selected_node(
@@ -1499,12 +1516,40 @@ mod internal {
             }
         }
 
+        /// Whether a `cfg` removes `node`. rust-analyzer expands no macro
+        /// there, nor would the compiler, so they stay as written.
+        fn is_disabled(
+            &self,
+            krate: &Crate,
+            node: &SyntaxNode,
+        ) -> bool {
+            let options = krate.cfg(self.sema.db);
+            let attributes = node
+                .ancestors()
+                .flat_map(|it| it.children())
+                .filter_map(ast::Attr::cast);
+            return expand_cfg_attr(
+                attributes,
+                || options,
+                |meta, _| {
+                    if let ast::Meta::CfgMeta(meta) = meta
+                        && let Some(it) = meta.cfg_predicate()
+                        && options.check(&CfgExpr::parse_from_ast(it))
+                            == Some(false)
+                    {
+                        return ControlFlow::Break(());
+                    }
+                    return ControlFlow::Continue(());
+                },
+            )
+            .is_some();
+        }
+
         /// The error for a macro that rust-analyzer recorded no expansion of.
         /// `node` is where it is used, possibly in the expansion of another
         /// macro. `path` is that of a function-like macro.
         fn not_expanded(
             &self,
-            krate: &Crate,
             name: impl Display,
             node: &SyntaxNode,
             path: Option<&ast::Path>,
@@ -1516,34 +1561,17 @@ mod internal {
                 .line
                 + 1;
 
-            let disabled_by = node
-                .ancestors()
-                .flat_map(|it| it.children())
-                .filter_map(ast::Attr::cast)
-                .find(|attr| {
-                    let Some(ast::Meta::CfgMeta(meta)) = attr.meta()
-                    else {
-                        return false;
-                    };
-                    meta.cfg_predicate().is_some_and(|it| {
-                        let condition = CfgExpr::parse_from_ast(it);
-                        krate.cfg(db).check(&condition) == Some(false)
-                    })
-                });
             // `resolve_macro_call` finds nothing without an expansion.
             let is_missing = path.is_some_and(|it| {
                 self.sema
                     .resolve_path_per_ns(it)
                     .is_none_or(|it| it.macro_ns.is_none())
             });
-            let reason = if let Some(attr) = disabled_by {
-                format!("the code is disabled by `{attr}`")
-            }
-            else if is_missing {
-                "no such macro in scope".to_owned()
+            let reason = if is_missing {
+                "no such macro in scope"
             }
             else {
-                "rust-analyzer did not analyze this use of it".to_owned()
+                "rust-analyzer did not analyze this use of it"
             };
 
             return ExpandemError::of_string(format!(
@@ -1574,6 +1602,7 @@ mod internal {
             {
                 CrateOrigin::Lang(LangCrateOrigin::Core) => MacroOrigin::Core,
                 CrateOrigin::Lang(LangCrateOrigin::Std) => MacroOrigin::Std,
+                CrateOrigin::Lang(LangCrateOrigin::Alloc) => MacroOrigin::Alloc,
                 _ => MacroOrigin::Other,
             };
         }
@@ -1604,8 +1633,9 @@ mod internal {
 
             let origin = def.map_or(MacroOrigin::Other, |it| self.origin(it));
             return match origin {
-                MacroOrigin::Std => self.options.include_std,
-                MacroOrigin::Core => self.options.include_core,
+                MacroOrigin::Std => self.options.with_std,
+                MacroOrigin::Core => self.options.with_core,
+                MacroOrigin::Alloc => self.options.with_alloc,
                 MacroOrigin::Other => selected != self.options.negate,
             };
         }
@@ -1857,7 +1887,7 @@ mod args {
     const NAME: &str = "expandem";
 
     const USAGE: &str = "expandem [OPTIONS] <SOURCE> [MACROS]...
-       expandem [OPTIONS] <--file <PATH>|--glob <GLOB>>... [MACROS]...";
+       expandem [OPTIONS] <--file <PATH>...|--glob <GLOB>...> [MACROS]...";
 
     const ENVIRONMENT: &str = "\
 Environment:
@@ -1871,10 +1901,12 @@ Environment:
     #[command(
         name = NAME,
         version,
-        about = "Expand Rust macros",
+        about = "Expand rust macros",
         override_usage = USAGE,
         after_help = ENVIRONMENT,
         args_override_self = true,
+        // Options without a `display_order` come last, before `--help` at 999.
+        next_display_order = 900,
     )]
     struct Cli {
         /// Source file to transform. Omit when passing `--file` or `--glob`;
@@ -1893,7 +1925,13 @@ Environment:
 
         /// Source file to transform; repeatable. Sources sharing a Cargo
         /// workspace load it once.
-        #[arg(short, long, value_name = "PATH")]
+        #[arg(
+            short,
+            long,
+            value_name = "PATH",
+            conflicts_with = "glob",
+            display_order = 10
+        )]
         file: Vec<PathBuf>,
 
         /// Like `--file` for every file the glob matches; quote it. `*` and `?`
@@ -1907,29 +1945,67 @@ Environment:
             value_name = "GLOB[:[SUFFIX]]",
             value_parser = parse_glob,
             value_hint = ValueHint::FilePath,
+            display_order = 20,
         )]
         glob: Vec<Glob>,
 
         /// Directory receiving each result, at the source's path relative to
         /// the current directory.
-        #[arg(short, long, value_name = "DIR")]
+        #[arg(short, long, value_name = "DIR", display_order = 30)]
         out_dir: Option<PathBuf>,
 
-        /// Write each result to the directory of its source; takes precedence
-        /// over `--out-dir`. Several `--file` require one of the two.
-        #[arg(short, long)]
+        /// Write each result to the directory of its source. Several `--file`
+        /// require this or `--out-dir`.
+        #[arg(short, long, conflicts_with = "out_dir", display_order = 40)]
         in_place: bool,
 
         #[command(flatten)]
         options: Options,
 
         /// Undo an earlier `--timed`.
-        #[arg(long = "no-timed", overrides_with = "timed")]
+        #[arg(
+            long = "no-timed",
+            overrides_with = "timed",
+            display_order = 151
+        )]
         _no_timed: bool,
 
+        /// Undo an earlier `--with-std`.
+        #[arg(
+            long = "without-std",
+            overrides_with = "with_std",
+            display_order = 61
+        )]
+        _without_std: bool,
+
+        /// Undo an earlier `--with-core`.
+        #[arg(
+            long = "without-core",
+            overrides_with = "with_core",
+            display_order = 71
+        )]
+        _without_core: bool,
+
+        /// Undo an earlier `--with-alloc`.
+        #[arg(
+            long = "without-alloc",
+            overrides_with = "with_alloc",
+            display_order = 81
+        )]
+        _without_alloc: bool,
+
+        /// Neither use nor change a background process that may be running, and
+        /// leave none behind.
+        #[arg(
+            long = "daemon-ignore",
+            conflicts_with = "daemon",
+            display_order = 141
+        )]
+        _daemon_ignore: bool,
+
         /// Stop all background processes.
-        #[arg(long, exclusive = true)]
-        stop_daemon: bool,
+        #[arg(long, exclusive = true, display_order = 142)]
+        daemon_stop: bool,
 
         /// Print a completion script for the shell.
         #[arg(long, value_name = "SHELL", exclusive = true)]
@@ -1966,7 +2042,7 @@ Environment:
         args: impl IntoIterator<Item = impl Into<OsString> + Clone>
     ) -> Result<Action, clap::Error> {
         let cli = Cli::try_parse_from(args)?;
-        if cli.stop_daemon {
+        if cli.daemon_stop {
             return Ok(Action::StopDaemons);
         }
         if let Some(socket) = cli.serve_daemon {
@@ -1997,7 +2073,7 @@ Environment:
             daemon::Limits::from_env()
                 .map_err(|it| error(ErrorKind::ValueValidation, it))?;
         }
-        let out_dir = cli.out_dir.filter(|_| !cli.in_place);
+        let out_dir = cli.out_dir;
         if files.len() > 1 && !cli.in_place && out_dir.is_none() {
             return Err(error(
                 ErrorKind::MissingRequiredArgument,
@@ -2044,11 +2120,9 @@ Environment:
 
         // A glob may match the results of an earlier run. Expanding them again
         // would add results of results on every run.
-        let results = options
-            .sources
+        let results = matches
             .iter()
-            .chain(&matches)
-            .filter_map(|it| {
+            .filter_map(|it: &Source| {
                 let result = fs::canonicalize(it.destination.as_ref()?).ok()?;
                 (fs::canonicalize(&it.path).ok()? != result).then_some(result)
             })
