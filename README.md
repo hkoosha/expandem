@@ -20,6 +20,9 @@ expandem path/to/source.rs 'my_crate::**'
 # Expand std macros too:
 expandem path/to/source.rs --with-std
 
+# Enable a Cargo feature, and expand macros in tests:
+expandem path/to/source.rs -r some_feature -r test
+
 # Cleanup the code to make it more human-readable:
 expandem path/to/source.rs --fix
 
@@ -109,6 +112,9 @@ Options:
       --without-alloc           Undo an earlier `--with-alloc`
   -n, --negate                  Treat the macro paths as exclusions rather than inclusions. Does not
                                 affect macros of `std`, `core`, and `alloc`
+  -r, --feature <FEATURE>       Cargo feature to enable, besides the default ones; repeatable or
+                                separated by commas. `PACKAGE/FEATURE` enables that of one package.
+                                `test` enables `cfg(test)`, to expand macros in tests
       --skip-build-scripts      Skip running build.rs scripts and proc macros
       --skip-proc-macros        Do not start the proc-macro server or expand proc macros
   -x, --fix                     Simplify branches, return blocks, parentheses, and paths. Then drop
