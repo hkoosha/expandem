@@ -1194,6 +1194,68 @@ struct Unit;
     }
 
     #[test]
+    fn expands_attribute_macros_that_a_condition_adds() {
+        let fixture = r#"
+//- proc_macros: identity, input_replace, derive_identity
+//- minicore: derive, clone, copy
+//- /main.rs crate:main cfg:test
+#[cfg_attr(test, proc_macros::input_replace(struct Replaced;))]
+struct Simple;
+#[cfg_attr(not(test), proc_macros::input_replace(struct Wrong;))]
+struct Inactive;
+#[cfg_attr(test, allow(before), derive(Clone), proc_macros::identity, allow(after))]
+#[cfg_attr(all(), cfg_attr(test, proc_macros::identity), cfg_attr(absent, allow(absent)))]
+struct Mixed;
+#[cfg_attr(test, allow(kept))]
+struct NoMacro;
+macro_rules! generate { () => {
+    #[cfg_attr(test, proc_macros::input_replace(struct Generated;))]
+    struct Original;
+} }
+generate!();
+#[cfg_attr(test, allow(kept), derive(Clone, proc_macros::DeriveIdentity, Copy))]
+struct Derive;
+#[cfg_attr(not(test), derive(proc_macros::DeriveIdentity))]
+struct InactiveDerive;
+"#;
+        let output = expanded(fixture, &["proc_macros::**", "generate"]);
+        let lines = output.lines().map(str::trim).collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "struct Replaced;",
+                "#[cfg_attr(not(test), proc_macros::input_replace(struct Wrong;))]",
+                "struct Inactive;",
+                "#[derive(Clone)]",
+                "#[cfg_attr(absent, allow(absent))]",
+                "#[allow(before)]",
+                "#[allow(after)]",
+                "struct Mixed;",
+                "#[cfg_attr(test, allow(kept))]",
+                "struct NoMacro;",
+                "macro_rules! generate { () => {",
+                "#[cfg_attr(test, proc_macros::input_replace(struct Generated;))]",
+                "struct Original;",
+                "} }",
+                "struct Generated;",
+                "#[allow(kept)]",
+                "#[derive(Clone, Copy)]",
+                "struct Derive;",
+                "#[allow(kept)]",
+                "struct Derive;",
+                "#[cfg_attr(not(test), derive(proc_macros::DeriveIdentity))]",
+                "struct InactiveDerive;",
+            ],
+            "{output}",
+        );
+
+        // The macro decides, not `cfg_attr`, which is one of `core`.
+        let output = expanded(fixture, &["generate"]);
+        assert!(output.contains("struct Simple;"), "{output}");
+        assert_eq!(output.matches("struct Derive;").count(), 1, "{output}");
+    }
+
+    #[test]
     fn expands_macros_of_alloc_only_on_request() {
         let fixture = r#"
 //- /main.rs crate:main deps:std

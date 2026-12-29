@@ -282,7 +282,6 @@ mod internal {
         BTreeSet,
         VecDeque,
     };
-    use std::convert::Infallible;
     use std::fs;
     use std::ops::{
         ControlFlow,
@@ -1069,25 +1068,21 @@ mod internal {
                 None => continue,
             };
 
-            let m_attr = match item.attrs().find(|attr| {
-                let Some(path) = attr.meta().and_then(|meta| meta.path())
-                else {
-                    return false;
-                };
-
-                matches!(
+            let find_attr = |meta: &ast::Meta| {
+                let path = meta.path()?;
+                return matches!(
                     editor.sema.resolve_path(&path),
                     Some(PathResolution::Def(ModuleDef::Macro(it)))
                         if it == m_def
                 )
-            }) {
-                Some(it) => it,
-                None => continue,
+                .then_some(path);
             };
-
-            let m_path = match m_attr.meta().and_then(|meta| meta.path()) {
-                Some(it) => it,
-                None => continue,
+            let Some((m_attr, m_path)) = item
+                .attrs()
+                .flat_map(|attr| active_metas(editor.sema.db, krate, &attr))
+                .find_map(|meta| find_attr(&meta).map(|path| (meta, path)))
+            else {
+                continue;
             };
 
             if !editor.selects(&m_path.to_string(), Some(m_def)) {
@@ -1355,88 +1350,94 @@ mod internal {
                 let mut generated = Vec::new();
 
                 for attr in item.attrs() {
-                    let Some(meta) = attr.meta()
-                    else {
-                        continue;
-                    };
-                    if !meta
-                        .path()
-                        .is_some_and(|path| path.to_string() == "derive")
-                    {
-                        continue;
-                    }
+                    let mut is_changed = false;
+                    let mut kept = Vec::new();
 
-                    // One entry per derive, in the order rust-analyzer
-                    // resolves and expands them.
-                    let entries = derive_entries(&meta);
-                    let resolved = self
-                        .sema
-                        .resolve_derive_macro(&meta)
-                        .unwrap_or_default();
-                    let selected = entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, entry)| {
-                            let def = resolved.get(*index).copied().flatten();
-                            self.selects(entry, def)
-                        })
-                        .map(|(index, _)| index)
-                        .collect::<Vec<_>>();
-                    if is_expanded || selected.is_empty() {
-                        continue;
-                    }
-
-                    let Some(expansions) = self.sema.expand_derive_macro(&meta)
-                    else {
-                        if self.is_disabled(krate, meta.syntax()) {
-                            trace!("disabled: {meta}");
+                    for meta in active_metas(self.sema.db, krate, &attr) {
+                        if !is_derive(&meta) {
+                            kept.push(format!("#[{meta}]"));
                             continue;
                         }
-                        return Err(self.not_expanded(
-                            &meta,
-                            meta.syntax(),
-                            None,
-                        ));
-                    };
-                    if expansions.len() != entries.len() {
-                        return ExpandemError::fail(
-                            "could not match derive macros to their expansions",
-                        );
-                    }
 
-                    for &index in &selected {
-                        let Some(Some(expansion)) = expansions.get(index)
+                        // One entry per derive, in the order rust-analyzer
+                        // resolves and expands them.
+                        let entries = derive_entries(&meta);
+                        let resolved = self
+                            .sema
+                            .resolve_derive_macro(&meta)
+                            .unwrap_or_default();
+                        let selected = entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, entry)| {
+                                let def =
+                                    resolved.get(*index).copied().flatten();
+                                self.selects(entry, def)
+                            })
+                            .map(|(index, _)| index)
+                            .collect::<Vec<_>>();
+                        if is_expanded || selected.is_empty() {
+                            kept.push(format!("#[{meta}]"));
+                            continue;
+                        }
+
+                        let Some(expansions) =
+                            self.sema.expand_derive_macro(&meta)
                         else {
-                            return ExpandemError::fail(format!(
-                                "derive macro has no expansion: {}",
-                                entries[index],
+                            if self.is_disabled(krate, meta.syntax()) {
+                                trace!("disabled: {meta}");
+                                kept.push(format!("#[{meta}]"));
+                                continue;
+                            }
+                            return Err(self.not_expanded(
+                                &meta,
+                                meta.syntax(),
+                                None,
                             ));
                         };
+                        if expansions.len() != entries.len() {
+                            return ExpandemError::fail(
+                                "could not match derive macros to their expansions",
+                            );
+                        }
 
-                        generated.push(self.expand_selected_node(
-                            krate,
-                            &expansion.value,
-                            self.next_level(depth)?,
-                        )?);
+                        for &index in &selected {
+                            let Some(Some(expansion)) = expansions.get(index)
+                            else {
+                                return ExpandemError::fail(format!(
+                                    "derive macro has no expansion: {}",
+                                    entries[index],
+                                ));
+                            };
+
+                            generated.push(self.expand_selected_node(
+                                krate,
+                                &expansion.value,
+                                self.next_level(depth)?,
+                            )?);
+                        }
+
+                        is_changed = true;
+                        let remaining = entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| !selected.contains(index))
+                            .map(|(_, entry)| entry.as_str())
+                            .collect::<Vec<_>>();
+                        if !remaining.is_empty() {
+                            kept.push(format!(
+                                "#[derive({})]",
+                                remaining.join(", "),
+                            ));
+                        }
                     }
 
-                    let remaining = entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, _)| !selected.contains(index))
-                        .map(|(_, entry)| entry.as_str())
-                        .collect::<Vec<_>>();
-                    let replacement = if remaining.is_empty() {
-                        String::new()
+                    if is_changed {
+                        edits.push(Edit {
+                            range: attr.syntax().text_range(),
+                            replacement: kept.join("\n"),
+                        });
                     }
-                    else {
-                        format!("#[derive({})]", remaining.join(", "))
-                    };
-
-                    edits.push(Edit {
-                        range: attr.syntax().text_range(),
-                        replacement,
-                    });
                 }
 
                 if !generated.is_empty() {
@@ -1784,6 +1785,36 @@ mod internal {
         }
     }
 
+    /// The attributes that `attr` stands for: those a `cfg_attr` adds, or
+    /// `attr` itself. A `cfg_attr` whose condition is false stays as it is.
+    fn active_metas(
+        db: &RootDatabase,
+        krate: &Crate,
+        attr: &ast::Attr,
+    ) -> Vec<ast::Meta> {
+        let mut metas = Vec::new();
+        let mut pending = Vec::from_iter(attr.meta());
+        while let Some(meta) = pending.pop() {
+            if let ast::Meta::CfgAttrMeta(it) = &meta
+                && let Some(condition) = it.cfg_predicate()
+                && krate.cfg(db).check(&CfgExpr::parse_from_ast(condition))
+                    != Some(false)
+            {
+                let start = pending.len();
+                pending.extend(it.metas());
+                pending[start..].reverse();
+            }
+            else {
+                metas.push(meta);
+            }
+        }
+        return metas;
+    }
+
+    fn is_derive(meta: &ast::Meta) -> bool {
+        return meta.path().is_some_and(|it| it.to_string() == "derive");
+    }
+
     /// The attributes of `item` that its attribute macro `invoked` does not get
     /// to see, so that they are missing from the expansion without the macro
     /// having removed them: conditions, and derives before the macro.
@@ -1791,35 +1822,21 @@ mod internal {
         db: &RootDatabase,
         krate: &Crate,
         item: &ast::Item,
-        invoked: &ast::Attr,
+        invoked: &ast::Meta,
     ) -> Vec<String> {
-        let mut withheld = Vec::new();
-        for attr in item.attrs() {
-            let is_before = attr.syntax().text_range().start()
-                < invoked.syntax().text_range().start();
-            let mut is_active = false;
-            expand_cfg_attr::<Infallible>(
-                std::iter::once(attr.clone()),
-                || krate.cfg(db),
-                |meta, _| {
-                    is_active = true;
-                    let is_derive = || {
-                        meta.path().is_some_and(|it| it.to_string() == "derive")
-                    };
-                    if matches!(meta, ast::Meta::CfgMeta(_))
-                        || is_before && is_derive()
-                    {
-                        withheld.push(format!("#[{meta}]"));
-                    }
-                    return ControlFlow::Continue(());
-                },
-            );
-            // A `cfg_attr` whose condition is false.
-            if !is_active {
-                withheld.push(attr.to_string());
-            }
-        }
-        return withheld;
+        let start = invoked.syntax().text_range().start();
+        return item
+            .attrs()
+            .flat_map(|attr| active_metas(db, krate, &attr))
+            .filter(|meta| {
+                matches!(
+                    meta,
+                    ast::Meta::CfgMeta(_) | ast::Meta::CfgAttrMeta(_)
+                ) || meta.syntax().text_range().start() < start
+                    && is_derive(meta)
+            })
+            .map(|meta| format!("#[{meta}]"))
+            .collect();
     }
 
     /// Paths listed by a `derive` attribute, e.g. `["Debug", "serde::Serialize"]`.
