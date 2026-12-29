@@ -2,9 +2,9 @@ set shell := ["bash", "-e", "-u", "-o", "pipefail", "-c"]
 
 export RUST_BACKTRACE := 'full'
 
-[private]
-@def:
-  just -l
+quick-install:
+  cargo build --release
+  cargo install --path .
 
 clean:
   cargo clean
@@ -34,6 +34,3 @@ alias r := run
 install: build-release
   cargo install --path .
 
-quick-install:
-  cargo build --release
-  cargo install --path .

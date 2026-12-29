@@ -79,6 +79,18 @@ pub struct Options {
     #[arg(short, long, display_order = 90)]
     pub negate: bool,
 
+    /// Cargo feature to enable, besides the default ones; repeatable or
+    /// separated by commas. `PACKAGE/FEATURE` enables that of one package.
+    /// `test` enables `cfg(test)`, to expand macros in tests.
+    #[arg(
+        short = 'r',
+        long = "feature",
+        value_name = "FEATURE",
+        value_delimiter = ',',
+        display_order = 95
+    )]
+    pub features: Vec<String>,
+
     /// Skip running build.rs scripts and proc macros.
     #[arg(long, display_order = 100)]
     pub skip_build_scripts: bool,

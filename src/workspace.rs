@@ -40,8 +40,10 @@ use ra_ap_load_cargo::{
 use ra_ap_proc_macro_api::client::ProcMacroClient;
 use ra_ap_project_model::{
     CargoConfig,
+    CargoFeatures,
     ProjectManifest,
     ProjectWorkspace,
+    ProjectWorkspaceKind,
     RustLibSource,
 };
 use ra_ap_vfs::file_set::FileSetConfig;
@@ -242,15 +244,40 @@ fn load_project(
     options: &Options,
 ) -> Result<ProjectWorkspace, ExpandemError> {
     trace!("reading workspace: {source}");
+    // `test` is a `cfg`; a feature of that name has to be `PACKAGE/test`.
+    let (test, features) = options
+        .features
+        .iter()
+        .cloned()
+        .partition::<Vec<_>, _>(|it| it == "test");
     let config = CargoConfig {
         sysroot: Some(RustLibSource::Discover),
         all_targets: true,
+        set_test: !test.is_empty(),
+        // Without these, build scripts and procedural macros would be built
+        // without the features of packages outside of the workspace.
+        extra_args: features
+            .iter()
+            .flat_map(|it| ["--features".to_owned(), it.clone()])
+            .collect(),
+        features: CargoFeatures::Selected {
+            features,
+            no_default_features: false,
+        },
         ..Default::default()
     };
     let manifest = ProjectManifest::discover_single(source)
         .map_err(|it| ExpandemError::Other(it.into_boxed_dyn_error()))?;
     let mut project = ProjectWorkspace::load(manifest, &config, &|_| {})
         .map_err(|it| ExpandemError::Other(it.into_boxed_dyn_error()))?;
+    // The fallback of rust-analyzer has neither features nor dependencies.
+    if test.len() < options.features.len()
+        && let ProjectWorkspaceKind::Cargo {
+            error: Some(err), ..
+        } = &project.kind
+    {
+        return Err(ExpandemError::of_string(err.to_string()));
+    }
     if !options.skip_build_scripts {
         let build_scripts = project
             .run_build_scripts(&config, &|_| {})

@@ -393,6 +393,130 @@ fn uses_the_environment_of_each_client() {
 }
 
 #[test]
+fn enables_the_features_of_each_request() {
+    let project = Project::new("features");
+    // Not a member of the workspace, and its procedural macro has a feature.
+    project.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"macros\"]\n\
+         resolver = \"3\"\n",
+    );
+    project.write(
+        "macros/Cargo.toml",
+        "[package]\nname = \"macros\"\nedition = \"2024\"\n\
+         [lib]\nproc-macro = true\n[features]\nloud = []\n",
+    );
+    project.write(
+        "macros/src/lib.rs",
+        &format!(
+            "{MACROS}\n#[proc_macro]\n\
+             pub fn loud(_: TokenStream) -> TokenStream {{\n    \
+             format!(\"const LOUD: bool = {{}};\", cfg!(feature = \"loud\"))\n        \
+             .parse()\n        .unwrap()\n}}\n",
+        ),
+    );
+    project.write("app/src/main.rs", &format!("{MAIN}\nmacros::loud!();\n"));
+    let run = |args: &[&str]| {
+        let args = [&["app/src/main.rs"], args].concat();
+        let cold = project.command(&args).output().unwrap();
+        let args = [&["--daemon"], args.as_slice()].concat();
+        let warm = project.command(&args).output().unwrap();
+        assert_eq!(warm, cold);
+        return cold;
+    };
+    let expand = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{output:?}");
+        let output = String::from_utf8(output.stdout).unwrap();
+        return ["EXTRA: bool = true", "LOUD: bool = true"]
+            .map(|it| output.contains(it));
+    };
+
+    assert_eq!(expand(&["-r", "extra"]), [true, false]);
+    assert_eq!(expand(&["--feature", "macros/loud"]), [false, true]);
+    assert_eq!(expand(&["-r", "extra", "-r", "macros/loud"]), [true; 2]);
+    assert_eq!(expand(&["-r", "extra,macros/loud"]), [true; 2]);
+    assert_eq!(expand(&[]), [false; 2]);
+
+    let output = run(&["-r", "absent"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("absent"), "{stderr}");
+    assert_eq!(expand(&["-r", "extra"]), [true, false]);
+}
+
+#[test]
+fn expands_tests_on_request() {
+    let project = Project::new("tests");
+    // A feature of the same name needs its package.
+    let manifest = project.dir.join("app/Cargo.toml");
+    let manifest = fs::read_to_string(manifest).unwrap();
+    project.write("app/Cargo.toml", &format!("{manifest}test = []\n"));
+    project.write(
+        "app/src/main.rs",
+        &format!(
+            r#"{MAIN}
+macro_rules! is {{ ($name:ident) => {{ const $name: u8 = 1; }} }}
+#[cfg(not(test))]
+is!(NOT_TEST);
+#[cfg(feature = "test")]
+is!(FEATURE);
+#[cfg(test)]
+mod inline {{
+    is!(MODULE);
+    #[test]
+    fn test() {{ is!(FUNCTION); }}
+    #[cfg(feature = "extra")]
+    is!(BOTH);
+}}
+#[cfg(test)]
+mod outer;
+"#,
+        ),
+    );
+    project.write("app/src/outer.rs", "is!(OUTER);\n");
+    project.write(
+        "app/tests/it.rs",
+        "macro_rules! is { ($name:ident) => { const $name: u8 = 1; } }\n\
+         #[test]\nfn test() { is!(INTEGRATION); }\n",
+    );
+    let expanded = |args: &[&str]| {
+        let cold = project.command(args).output().unwrap();
+        let args = [&["--daemon"], args].concat();
+        assert_eq!(project.command(&args).output().unwrap(), cold);
+        assert!(cold.status.success(), "{cold:?}");
+        let output = String::from_utf8(cold.stdout).unwrap();
+        return [
+            "NOT_TEST",
+            "FEATURE",
+            "MODULE",
+            "FUNCTION",
+            "BOTH",
+            "OUTER",
+            "INTEGRATION",
+        ]
+        .into_iter()
+        .filter(|it| output.contains(&format!("const {it}: u8 = 1;")))
+        .collect::<Vec<_>>();
+    };
+
+    let main = "app/src/main.rs";
+    assert_eq!(expanded(&[main]), ["NOT_TEST"]);
+    assert_eq!(expanded(&[main, "-r", "test"]), ["MODULE", "FUNCTION"]);
+    assert_eq!(
+        expanded(&[main, "-r", "extra,test"]),
+        ["MODULE", "FUNCTION", "BOTH"],
+    );
+    assert_eq!(expanded(&[main, "-r", "app/test"]), ["NOT_TEST", "FEATURE"],);
+    assert_eq!(expanded(&["app/src/outer.rs", "-r", "test"]), ["OUTER"]);
+    assert_eq!(
+        expanded(&["app/tests/it.rs", "-r", "test"]),
+        ["INTEGRATION"],
+    );
+}
+
+#[test]
 fn warns_of_selectors_that_match_no_macro() {
     let project = Project::new("selectors");
     project.write("app/src/main.rs", &format!("{MAIN}\nmod other;\n"));
